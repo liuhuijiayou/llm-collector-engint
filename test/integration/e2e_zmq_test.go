@@ -248,7 +248,7 @@ func mkBlockStored(hashes []int64, parentHash *int64, tokenIDs []int) interface{
 	for i, v := range hashes {
 		hs[i] = v
 	}
-	return []interface{}{"BlockStored", []interface{}{hs, parent, tids, len(tokenIDs), nil, "GPU"}}
+	return []interface{}{"BlockStored", hs, parent, tids, len(tokenIDs), nil, "GPU"}
 }
 
 func mkBlockRemoved(hashes []int64) interface{} {
@@ -256,11 +256,11 @@ func mkBlockRemoved(hashes []int64) interface{} {
 	for i, v := range hashes {
 		hs[i] = v
 	}
-	return []interface{}{"BlockRemoved", []interface{}{hs, "GPU"}}
+	return []interface{}{"BlockRemoved", hs, "GPU"}
 }
 
 func mkAllBlocksCleared() interface{} {
-	return []interface{}{"AllBlocksCleared", []interface{}{}}
+	return []interface{}{"AllBlocksCleared"}
 }
 
 func int64Ptr(v int64) *int64 { return &v }

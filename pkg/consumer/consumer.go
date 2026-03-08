@@ -83,7 +83,7 @@ func (c *Consumer) processMessage(msg zmq.Msg) error {
 	if len(msg.Frames[1]) != 8 {
 		return fmt.Errorf("expected 8-byte sequence, got %d bytes", len(msg.Frames[1]))
 	}
-	seq := binary.LittleEndian.Uint64(msg.Frames[1])
+	seq := binary.BigEndian.Uint64(msg.Frames[1])
 	_ = seq // Available for ordering/dedup if needed.
 
 	// Frame 2: msgpack payload (EventBatch)
@@ -117,11 +117,13 @@ func (c *Consumer) decodeEventBatch(data []byte) error {
 	return nil
 }
 
-// decodeEvent decodes a single tagged event: [type_tag, fields_array]
+// decodeEvent decodes a single tagged event.
+// msgspec with tag=True + array_like=True encodes as:
+//   [type_tag, field1, field2, ...]  (flat array, tag is first element)
 func (c *Consumer) decodeEvent(raw interface{}) error {
 	arr, ok := raw.([]interface{})
-	if !ok || len(arr) != 2 {
-		return fmt.Errorf("event is not a 2-element array: %T", raw)
+	if !ok || len(arr) < 1 {
+		return fmt.Errorf("event is not an array: %T", raw)
 	}
 
 	tag, ok := arr[0].(string)
@@ -129,10 +131,8 @@ func (c *Consumer) decodeEvent(raw interface{}) error {
 		return fmt.Errorf("event tag is not a string: %T", arr[0])
 	}
 
-	fields, ok := arr[1].([]interface{})
-	if !ok {
-		return fmt.Errorf("event fields is not an array: %T", arr[1])
-	}
+	// Fields are everything after the tag.
+	fields := arr[1:]
 
 	switch tag {
 	case "BlockStored":
