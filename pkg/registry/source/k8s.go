@@ -24,7 +24,9 @@ const (
 	labelModelNameFallback  = "model-name"
 	annotationKVEndpoint    = "lucario.zoe.im/kv-event-endpoint"
 	annotationPorts         = "kwai.io/ports"
+	annotationKCEPorts      = "io.kwai.kce.ports.inference-container"
 	defaultKVEventPort      = "5557"
+	defaultKVEventPortName  = "AUTO_PORT5"
 )
 
 // K8sSource watches Kubernetes pods and emits engine events.
@@ -157,7 +159,12 @@ func (s *K8sSource) podToEngine(pod *corev1.Pod) (engine.Engine, bool) {
 
 	kvEndpoint := podAnnotation(pod, annotationKVEndpoint)
 	if kvEndpoint == "" {
-		kvEndpoint = fmt.Sprintf("tcp://%s:%s", pod.Status.PodIP, defaultKVEventPort)
+		// Try to get KV event port from KCE ports annotation
+		if port := getKCEPort(pod, defaultKVEventPortName); port != "" {
+			kvEndpoint = fmt.Sprintf("tcp://%s:%s", pod.Status.PodIP, port)
+		} else {
+			kvEndpoint = fmt.Sprintf("tcp://%s:%s", pod.Status.PodIP, defaultKVEventPort)
+		}
 	}
 
 	dc := dcFromNodeName(pod.Spec.NodeName)
@@ -219,19 +226,37 @@ func dcFromNodeName(nodeName string) string {
 	return ""
 }
 
-// inferServicePort tries to extract the serving port from the pod.
-// Checks kwai.io/ports annotation first, then falls back to first container port.
-func inferServicePort(pod *corev1.Pod) string {
-	if portsJSON := podAnnotation(pod, annotationPorts); portsJSON != "" {
-		var ports map[string]interface{}
-		if err := json.Unmarshal([]byte(portsJSON), &ports); err == nil {
-			// Look for common port keys
-			for _, key := range []string{"http", "grpc", "serving"} {
-				if v, ok := ports[key]; ok {
-					return fmt.Sprintf("%v", v)
-				}
-			}
+// kcePort represents a port entry in the io.kwai.kce.ports annotation.
+type kcePort struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// getKCEPort extracts a named port from io.kwai.kce.ports.inference-container annotation.
+// Format: [{"name":"AUTO_PORT0","value":"21026"},{"name":"AUTO_PORT5","value":"21031"}]
+func getKCEPort(pod *corev1.Pod, portName string) string {
+	portsJSON := podAnnotation(pod, annotationKCEPorts)
+	if portsJSON == "" {
+		return ""
+	}
+	var ports []kcePort
+	if err := json.Unmarshal([]byte(portsJSON), &ports); err != nil {
+		return ""
+	}
+	for _, p := range ports {
+		if p.Name == portName {
+			return p.Value
 		}
+	}
+	return ""
+}
+
+// inferServicePort extracts the inference serving port from pod annotations.
+// Reads AUTO_PORT3 from KCE ports (convention), falls back to container ports.
+func inferServicePort(pod *corev1.Pod) string {
+	// KCE ports: AUTO_PORT3 is the inference service port
+	if port := getKCEPort(pod, "AUTO_PORT3"); port != "" {
+		return port
 	}
 	// Fall back to first container port.
 	for _, c := range pod.Spec.Containers {
