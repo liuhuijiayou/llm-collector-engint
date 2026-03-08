@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package lucario;
+
+option go_package = "go.zoe.im/lucario/pkg/api/pb;pb";
+
+service LucarioService {
+  // MatchPrefix finds engine instances with the longest consecutive prefix
+  // match against the given block hash chain.
+  rpc MatchPrefix(MatchPrefixRequest) returns (MatchPrefixResponse);
+
+  // GetInstanceCache returns cache information for a specific engine instance.
+  rpc GetInstanceCache(GetInstanceCacheRequest) returns (GetInstanceCacheResponse);
+
+  // ListInstances returns all tracked engine instances and their stats.
+  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
+}
+
+message MatchPrefixRequest {
+  // Chain of block hashes to match against (in order).
+  repeated int64 block_hashes = 1;
+
+  // Optional: only consider these instance IDs.
+  repeated string candidates = 2;
+}
+
+message MatchPrefixResponse {
+  repeated MatchResult results = 1;
+}
+
+message MatchResult {
+  string instance_id = 1;
+  int32 matched_blocks = 2;
+  double match_ratio = 3; // 0-100%
+}
+
+message GetInstanceCacheRequest {
+  string instance_id = 1;
+}
+
+message GetInstanceCacheResponse {
+  string instance_id = 1;
+  int32 total_blocks = 2;
+}
+
+message ListInstancesRequest {}
+
+message ListInstancesResponse {
+  repeated InstanceInfo instances = 1;
+}
+
+message InstanceInfo {
+  string instance_id = 1;
+  int32 total_blocks = 2;
+}
