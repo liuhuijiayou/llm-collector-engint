@@ -7,9 +7,17 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math"
+	"sync/atomic"
+	"time"
 
 	zmq "github.com/go-zeromq/zmq4"
 	"github.com/vmihailenco/msgpack/v5"
+)
+
+const (
+	initialBackoff = 1 * time.Second
+	maxBackoff     = 30 * time.Second
 )
 
 // EventHandler is the interface for processing KV cache events.
@@ -19,13 +27,25 @@ type EventHandler interface {
 	OnAllBlocksCleared(instanceID string)
 }
 
+// MetricsObserver receives consumer lifecycle notifications for metrics.
+type MetricsObserver interface {
+	OnMessageReceived(instanceID string)
+	OnError(instanceID string)
+	OnConnected(instanceID string)
+	OnDisconnected(instanceID string)
+	OnReconnect(instanceID string)
+}
+
 // Consumer connects to a SGLang instance's ZMQ PUB endpoint and
-// consumes KV cache events.
+// consumes KV cache events with automatic reconnection.
 type Consumer struct {
 	instanceID string
 	endpoint   string
 	handler    EventHandler
+	metrics    MetricsObserver
 	logger     *slog.Logger
+	connected  atomic.Bool
+	msgCount   atomic.Int64
 }
 
 // NewConsumer creates a new consumer for the given SGLang instance.
@@ -38,12 +58,72 @@ func NewConsumer(instanceID, endpoint string, handler EventHandler, logger *slog
 	}
 }
 
-// Run starts consuming events. It blocks until the context is cancelled.
+// SetMetrics sets the metrics observer for this consumer.
+func (c *Consumer) SetMetrics(m MetricsObserver) {
+	c.metrics = m
+}
+
+// IsConnected returns whether the consumer is currently connected.
+func (c *Consumer) IsConnected() bool {
+	return c.connected.Load()
+}
+
+// MessageCount returns the total messages processed.
+func (c *Consumer) MessageCount() int64 {
+	return c.msgCount.Load()
+}
+
+// Run starts consuming events with automatic reconnection.
+// It blocks until the context is cancelled.
 func (c *Consumer) Run(ctx context.Context) error {
+	backoff := initialBackoff
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		err := c.consumeLoop(ctx)
+		if ctx.Err() != nil {
+			c.logger.Info("consumer shutting down")
+			return nil
+		}
+
+		// Connection failed or lost — record error and reconnect.
+		c.setConnected(false)
+		if c.metrics != nil {
+			c.metrics.OnError(c.instanceID)
+		}
+
+		c.logger.Warn("consumer disconnected, will reconnect",
+			"error", err,
+			"backoff", backoff,
+		)
+
+		// Wait with backoff, respecting context cancellation.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+
+		// Exponential backoff.
+		backoff = time.Duration(math.Min(
+			float64(backoff)*2,
+			float64(maxBackoff),
+		))
+
+		if c.metrics != nil {
+			c.metrics.OnReconnect(c.instanceID)
+		}
+		c.logger.Info("attempting reconnection", "endpoint", c.endpoint)
+	}
+}
+
+func (c *Consumer) consumeLoop(ctx context.Context) error {
 	sub := zmq.NewSub(ctx)
 	defer sub.Close()
 
-	// Subscribe to all topics.
 	if err := sub.SetOption(zmq.OptionSubscribe, ""); err != nil {
 		return fmt.Errorf("set subscribe option: %w", err)
 	}
@@ -53,21 +133,40 @@ func (c *Consumer) Run(ctx context.Context) error {
 	}
 
 	c.logger.Info("connected to ZMQ endpoint", "endpoint", c.endpoint)
+	c.setConnected(true)
 
 	for {
 		msg, err := sub.Recv()
 		if err != nil {
 			if ctx.Err() != nil {
-				c.logger.Info("consumer shutting down")
 				return nil
 			}
-			c.logger.Error("recv error", "error", err)
-			continue
+			return fmt.Errorf("recv: %w", err)
+		}
+
+		c.msgCount.Add(1)
+		if c.metrics != nil {
+			c.metrics.OnMessageReceived(c.instanceID)
 		}
 
 		if err := c.processMessage(msg); err != nil {
 			c.logger.Error("process message error", "error", err)
+			if c.metrics != nil {
+				c.metrics.OnError(c.instanceID)
+			}
 		}
+	}
+}
+
+func (c *Consumer) setConnected(v bool) {
+	c.connected.Store(v)
+	if c.metrics == nil {
+		return
+	}
+	if v {
+		c.metrics.OnConnected(c.instanceID)
+	} else {
+		c.metrics.OnDisconnected(c.instanceID)
 	}
 }
 
@@ -119,7 +218,8 @@ func (c *Consumer) decodeEventBatch(data []byte) error {
 
 // decodeEvent decodes a single tagged event.
 // msgspec with tag=True + array_like=True encodes as:
-//   [type_tag, field1, field2, ...]  (flat array, tag is first element)
+//
+//	[type_tag, field1, field2, ...]  (flat array, tag is first element)
 func (c *Consumer) decodeEvent(raw interface{}) error {
 	arr, ok := raw.([]interface{})
 	if !ok || len(arr) < 1 {

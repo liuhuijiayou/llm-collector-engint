@@ -8,19 +8,30 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"go.zoe.im/lucario/pkg/api"
 	"go.zoe.im/lucario/pkg/consumer"
 	"go.zoe.im/lucario/pkg/engine"
+	"go.zoe.im/lucario/pkg/healthcheck"
 	"go.zoe.im/lucario/pkg/index"
+	"go.zoe.im/lucario/pkg/metrics"
 	"go.zoe.im/lucario/pkg/registry"
 	"go.zoe.im/lucario/pkg/registry/source"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+)
+
+// Set via -ldflags at build time.
+var (
+	version = "dev"
+	commit  = "unknown"
+	date    = "unknown"
 )
 
 func main() {
@@ -30,25 +41,58 @@ func main() {
 		httpListen = flag.String("http-listen", ":8080", "HTTP listen address")
 		kubeconfig = flag.String("kubeconfig", "", "path to kubeconfig (omit for in-cluster)")
 		namespace  = flag.String("namespace", "", "kubernetes namespace to watch (all if empty)")
+		showVer    = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 
+	if *showVer {
+		fmt.Printf("lucario %s (commit=%s, built=%s)\n", version, commit, date)
+		os.Exit(0)
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	startTime := time.Now()
+
+	// Log startup info.
+	buildInfo, _ := debug.ReadBuildInfo()
+	goVersion := ""
+	if buildInfo != nil {
+		goVersion = buildInfo.GoVersion
+	}
+	logger.Info("lucario starting",
+		"version", version,
+		"commit", commit,
+		"built", date,
+		"go", goVersion,
+		"grpc", *listen,
+		"http", *httpListen,
+		"engines_flag", *engines,
+		"namespace", *namespace,
+	)
 
 	// Set up context with signal handling.
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// Create the shared index.
+	// Create metrics and start uptime tracker.
+	m := metrics.New()
+	m.StartUptimeTracker(ctx, startTime)
+
+	// Create the shared index and wire metrics as observer.
 	idx := index.New()
+	idx.SetObserver(m)
 
 	// Create the event handler that bridges consumer events to the index.
 	handler := &indexHandler{idx: idx}
 
 	// Track active consumers so registry callbacks can start/stop them.
 	var mu sync.Mutex
-	consumers := make(map[string]context.CancelFunc)
+	consumers := make(map[string]*consumer.Consumer)
+	consumerCancels := make(map[string]context.CancelFunc)
 	var wg sync.WaitGroup
+
+	// Create the health checker.
+	hc := healthcheck.New(nil, m, logger) // registry set below
 
 	// Create the registry with lifecycle callbacks.
 	reg := registry.NewRegistry(
@@ -56,13 +100,19 @@ func main() {
 		registry.WithOnAdd(func(e *engine.Engine) {
 			mu.Lock()
 			defer mu.Unlock()
-			if _, exists := consumers[e.ID]; exists {
+			if _, exists := consumerCancels[e.ID]; exists {
 				return
 			}
 			cctx, ccancel := context.WithCancel(ctx)
-			consumers[e.ID] = ccancel
+			consumerCancels[e.ID] = ccancel
 
 			c := consumer.NewConsumer(e.ID, e.KVEventEndpoint, handler, logger)
+			c.SetMetrics(m)
+			consumers[e.ID] = c
+
+			hc.RegisterConsumer(e.ID, c)
+			m.OnEngineAdd(e.Model, string(e.Status))
+
 			wg.Add(1)
 			go func(id string) {
 				defer wg.Done()
@@ -73,14 +123,20 @@ func main() {
 		}),
 		registry.WithOnRemove(func(e *engine.Engine) {
 			mu.Lock()
-			if cancel, ok := consumers[e.ID]; ok {
+			if cancel, ok := consumerCancels[e.ID]; ok {
 				cancel()
+				delete(consumerCancels, e.ID)
 				delete(consumers, e.ID)
 			}
 			mu.Unlock()
+			hc.UnregisterConsumer(e.ID)
+			m.OnEngineRemove(e.Model, string(e.Status))
 			idx.HandleAllBlocksCleared(e.ID)
 		}),
 	)
+
+	// Wire health checker to registry now that it's created.
+	hc = healthcheck.New(reg, m, logger)
 
 	// Add sources based on flags.
 	if *engines != "" {
@@ -99,6 +155,7 @@ func main() {
 			})
 		}
 		reg.AddSource(ctx, source.NewStaticSource(staticEngines))
+		logger.Info("static engines configured", "count", len(staticEngines))
 	}
 
 	// Add K8s source if kubeconfig is set or running in-cluster.
@@ -110,8 +167,15 @@ func main() {
 		reg.AddSource(ctx, k8sSrc)
 	}
 
+	// Start health checker.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hc.Run(ctx)
+	}()
+
 	// Start API servers.
-	srv := api.NewServer(idx, reg, logger)
+	srv := api.NewServer(idx, reg, m, logger)
 
 	wg.Add(1)
 	go func() {
@@ -129,7 +193,9 @@ func main() {
 		go func() {
 			<-ctx.Done()
 			logger.Info("HTTP server shutting down")
-			httpSrv.Close()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			httpSrv.Shutdown(shutCtx)
 		}()
 		if err := httpSrv.ListenAndServe(); err != http.ErrServerClosed {
 			logger.Error("HTTP server error", "error", err)
@@ -141,11 +207,45 @@ func main() {
 		"http", *httpListen,
 	)
 
-	// Wait for shutdown.
+	// Wait for shutdown signal.
 	<-ctx.Done()
 	logger.Info("shutting down...")
-	wg.Wait()
-	logger.Info("lucario stopped")
+
+	// Cancel all consumer contexts for graceful drain.
+	mu.Lock()
+	for id, cancel := range consumerCancels {
+		cancel()
+		delete(consumerCancels, id)
+	}
+	mu.Unlock()
+
+	// Wait up to 5s for goroutines to finish, then force exit.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// Clean shutdown.
+	case <-time.After(5 * time.Second):
+		logger.Warn("graceful shutdown timed out, forcing exit")
+	}
+
+	// Collect total message counts.
+	mu.Lock()
+	var totalMsgs int64
+	for _, c := range consumers {
+		totalMsgs += c.MessageCount()
+	}
+	mu.Unlock()
+
+	uptime := time.Since(startTime)
+	logger.Info("lucario stopped",
+		"uptime", uptime.String(),
+		"total_messages", totalMsgs,
+	)
 }
 
 type engineSpec struct {

@@ -19,9 +19,10 @@ type Metrics struct {
 	IndexEventsTotal    *prometheus.CounterVec
 
 	// Consumer metrics
-	ConsumerMessagesTotal *prometheus.CounterVec
-	ConsumerErrorsTotal   *prometheus.CounterVec
-	ConsumerConnected     *prometheus.GaugeVec
+	ConsumerMessagesTotal   *prometheus.CounterVec
+	ConsumerErrorsTotal     *prometheus.CounterVec
+	ConsumerConnected       *prometheus.GaugeVec
+	ConsumerReconnectsTotal *prometheus.CounterVec
 
 	// API metrics
 	APIRequestsTotal          *prometheus.CounterVec
@@ -33,6 +34,12 @@ type Metrics struct {
 	// Match metrics
 	MatchPrefixRequestsTotal prometheus.Counter
 	MatchPrefixHitRatio      prometheus.Histogram
+
+	// Health check metrics
+	EngineHealthStatus *prometheus.GaugeVec
+
+	// Process metrics
+	UptimeSeconds prometheus.Gauge
 }
 
 // New creates and registers all Prometheus metrics.
@@ -63,6 +70,10 @@ func New() *Metrics {
 			Name: "lucario_consumer_connected",
 			Help: "1 if connected, 0 if not",
 		}, []string{"instance_id"}),
+		ConsumerReconnectsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lucario_consumer_reconnects_total",
+			Help: "Total reconnection attempts",
+		}, []string{"instance_id"}),
 
 		APIRequestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lucario_api_requests_total",
@@ -87,6 +98,16 @@ func New() *Metrics {
 			Help:    "Distribution of best match ratios",
 			Buckets: []float64{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100},
 		}),
+
+		EngineHealthStatus: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "lucario_engine_health_status",
+			Help: "Engine health: 1=healthy, 0.5=degraded, 0=unknown",
+		}, []string{"instance_id", "model"}),
+
+		UptimeSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "lucario_uptime_seconds",
+			Help: "Process uptime in seconds",
+		}),
 	}
 
 	prometheus.MustRegister(
@@ -96,14 +117,33 @@ func New() *Metrics {
 		m.ConsumerMessagesTotal,
 		m.ConsumerErrorsTotal,
 		m.ConsumerConnected,
+		m.ConsumerReconnectsTotal,
 		m.APIRequestsTotal,
 		m.APIRequestDurationSeconds,
 		m.RegistryEnginesTotal,
 		m.MatchPrefixRequestsTotal,
 		m.MatchPrefixHitRatio,
+		m.EngineHealthStatus,
+		m.UptimeSeconds,
 	)
 
 	return m
+}
+
+// StartUptimeTracker starts a goroutine that updates the uptime gauge every 10s.
+func (m *Metrics) StartUptimeTracker(ctx context.Context, startTime time.Time) {
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			m.UptimeSeconds.Set(time.Since(startTime).Seconds())
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 }
 
 // --- Index observer implementation ---
@@ -151,6 +191,11 @@ func (m *Metrics) OnDisconnected(instanceID string) {
 	m.ConsumerConnected.WithLabelValues(instanceID).Set(0)
 }
 
+// OnReconnect increments the reconnection counter.
+func (m *Metrics) OnReconnect(instanceID string) {
+	m.ConsumerReconnectsTotal.WithLabelValues(instanceID).Inc()
+}
+
 // --- Registry metrics ---
 
 // OnEngineAdd increments the registry engines gauge.
@@ -169,6 +214,13 @@ func (m *Metrics) OnEngineRemove(model, status string) {
 func (m *Metrics) ObserveMatch(bestRatio float64) {
 	m.MatchPrefixRequestsTotal.Inc()
 	m.MatchPrefixHitRatio.Observe(bestRatio)
+}
+
+// --- Health metrics ---
+
+// SetEngineHealth updates the engine health status gauge.
+func (m *Metrics) SetEngineHealth(instanceID, model string, value float64) {
+	m.EngineHealthStatus.WithLabelValues(instanceID, model).Set(value)
 }
 
 // --- HTTP Middleware ---

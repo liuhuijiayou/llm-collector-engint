@@ -1,3 +1,10 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lucario
+  labels:
+    app: lucario
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,7 +12,7 @@ metadata:
   labels:
     app: lucario
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: lucario
@@ -13,7 +20,19 @@ spec:
     metadata:
       labels:
         app: lucario
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
+      serviceAccountName: lucario
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app: lucario
       containers:
       - name: lucario
         image: lucario:latest
@@ -44,7 +63,7 @@ spec:
             cpu: 100m
             memory: 128Mi
           limits:
-            cpu: 500m
+            cpu: "1"
             memory: 512Mi
 ---
 apiVersion: v1
@@ -79,7 +98,7 @@ metadata:
   name: lucario
 subjects:
 - kind: ServiceAccount
-  name: default
+  name: lucario
   namespace: default
 roleRef:
   kind: ClusterRole

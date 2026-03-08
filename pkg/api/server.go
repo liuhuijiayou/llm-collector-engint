@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.zoe.im/lucario/pkg/engine"
 	"go.zoe.im/lucario/pkg/index"
+	"go.zoe.im/lucario/pkg/metrics"
 	"go.zoe.im/lucario/pkg/registry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,14 +27,16 @@ type Server struct {
 	pb.UnimplementedLucarioServiceServer
 	idx      *index.Index
 	registry *registry.Registry
+	metrics  *metrics.Metrics
 	logger   *slog.Logger
 }
 
 // NewServer creates a new API server backed by the given index and registry.
-func NewServer(idx *index.Index, reg *registry.Registry, logger *slog.Logger) *Server {
+func NewServer(idx *index.Index, reg *registry.Registry, m *metrics.Metrics, logger *slog.Logger) *Server {
 	return &Server{
 		idx:      idx,
 		registry: reg,
+		metrics:  m,
 		logger:   logger,
 	}
 }
@@ -40,6 +44,14 @@ func NewServer(idx *index.Index, reg *registry.Registry, logger *slog.Logger) *S
 // MatchPrefix implements the gRPC MatchPrefix RPC.
 func (s *Server) MatchPrefix(_ context.Context, req *pb.MatchPrefixRequest) (*pb.MatchPrefixResponse, error) {
 	results := s.idx.MatchPrefix(req.BlockHashes, req.Candidates)
+
+	var bestRatio float64
+	if len(results) > 0 {
+		bestRatio = results[0].MatchRatio
+	}
+	if s.metrics != nil {
+		s.metrics.ObserveMatch(bestRatio)
+	}
 
 	resp := &pb.MatchPrefixResponse{
 		Results: make([]*pb.MatchResult, len(results)),
@@ -153,7 +165,11 @@ func (s *Server) StartGRPC(ctx context.Context, addr string) error {
 		return err
 	}
 
-	grpcServer := grpc.NewServer()
+	var opts []grpc.ServerOption
+	if s.metrics != nil {
+		opts = append(opts, grpc.UnaryInterceptor(s.metrics.UnaryServerInterceptor()))
+	}
+	grpcServer := grpc.NewServer(opts...)
 	pb.RegisterLucarioServiceServer(grpcServer, s)
 	reflection.Register(grpcServer)
 
@@ -210,7 +226,11 @@ func (s *Server) HTTPHandler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 	})
+	mux.Handle("GET /metrics", promhttp.Handler())
 
+	if s.metrics != nil {
+		return s.metrics.HTTPMiddleware(mux)
+	}
 	return mux
 }
 
@@ -222,6 +242,14 @@ func (s *Server) httpMatchPrefix(w http.ResponseWriter, r *http.Request) {
 	}
 
 	results := s.idx.MatchPrefix(req.BlockHashes, req.Candidates)
+
+	var bestRatio float64
+	if len(results) > 0 {
+		bestRatio = results[0].MatchRatio
+	}
+	if s.metrics != nil {
+		s.metrics.ObserveMatch(bestRatio)
+	}
 
 	out := make([]httpMatchResult, len(results))
 	for i, r := range results {
@@ -248,7 +276,6 @@ func (s *Server) httpListInstances(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) httpGetInstance(w http.ResponseWriter, r *http.Request) {
-	// Extract instance ID from path: /v1/instances/{id}
 	instanceID := strings.TrimPrefix(r.URL.Path, "/v1/instances/")
 	if instanceID == "" {
 		http.Error(w, `{"error":"instance_id required"}`, http.StatusBadRequest)
