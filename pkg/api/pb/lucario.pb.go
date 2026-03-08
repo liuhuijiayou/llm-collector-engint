@@ -407,6 +407,238 @@ func (x *InstanceInfo) GetTotalBlocks() int32 {
 	return 0
 }
 
+type EngineInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
+	Model         string                 `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
+	Status        string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
+	TotalBlocks   int32                  `protobuf:"varint,5,opt,name=total_blocks,json=totalBlocks,proto3" json:"total_blocks,omitempty"`
+	Labels        map[string]string      `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	PodName       string                 `protobuf:"bytes,7,opt,name=pod_name,json=podName,proto3" json:"pod_name,omitempty"`
+	Dc            string                 `protobuf:"bytes,8,opt,name=dc,proto3" json:"dc,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EngineInfo) Reset() {
+	*x = EngineInfo{}
+	mi := &file_proto_lucario_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EngineInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EngineInfo) ProtoMessage() {}
+
+func (x *EngineInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_lucario_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EngineInfo.ProtoReflect.Descriptor instead.
+func (*EngineInfo) Descriptor() ([]byte, []int) {
+	return file_proto_lucario_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *EngineInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *EngineInfo) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *EngineInfo) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *EngineInfo) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *EngineInfo) GetTotalBlocks() int32 {
+	if x != nil {
+		return x.TotalBlocks
+	}
+	return 0
+}
+
+func (x *EngineInfo) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *EngineInfo) GetPodName() string {
+	if x != nil {
+		return x.PodName
+	}
+	return ""
+}
+
+func (x *EngineInfo) GetDc() string {
+	if x != nil {
+		return x.Dc
+	}
+	return ""
+}
+
+type ListEnginesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Model         string                 `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"` // optional: filter by model
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEnginesRequest) Reset() {
+	*x = ListEnginesRequest{}
+	mi := &file_proto_lucario_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEnginesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEnginesRequest) ProtoMessage() {}
+
+func (x *ListEnginesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_lucario_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEnginesRequest.ProtoReflect.Descriptor instead.
+func (*ListEnginesRequest) Descriptor() ([]byte, []int) {
+	return file_proto_lucario_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ListEnginesRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+type ListEnginesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Engines       []*EngineInfo          `protobuf:"bytes,1,rep,name=engines,proto3" json:"engines,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEnginesResponse) Reset() {
+	*x = ListEnginesResponse{}
+	mi := &file_proto_lucario_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEnginesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEnginesResponse) ProtoMessage() {}
+
+func (x *ListEnginesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_lucario_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEnginesResponse.ProtoReflect.Descriptor instead.
+func (*ListEnginesResponse) Descriptor() ([]byte, []int) {
+	return file_proto_lucario_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ListEnginesResponse) GetEngines() []*EngineInfo {
+	if x != nil {
+		return x.Engines
+	}
+	return nil
+}
+
+type GetEngineRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetEngineRequest) Reset() {
+	*x = GetEngineRequest{}
+	mi := &file_proto_lucario_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetEngineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetEngineRequest) ProtoMessage() {}
+
+func (x *GetEngineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_lucario_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetEngineRequest.ProtoReflect.Descriptor instead.
+func (*GetEngineRequest) Descriptor() ([]byte, []int) {
+	return file_proto_lucario_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *GetEngineRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
 var File_proto_lucario_proto protoreflect.FileDescriptor
 
 const file_proto_lucario_proto_rawDesc = "" +
@@ -438,11 +670,32 @@ const file_proto_lucario_proto_rawDesc = "" +
 	"\fInstanceInfo\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
-	"\ftotal_blocks\x18\x02 \x01(\x05R\vtotalBlocks2\x83\x02\n" +
+	"\ftotal_blocks\x18\x02 \x01(\x05R\vtotalBlocks\"\xa6\x02\n" +
+	"\n" +
+	"EngineInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
+	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x14\n" +
+	"\x05model\x18\x03 \x01(\tR\x05model\x12\x16\n" +
+	"\x06status\x18\x04 \x01(\tR\x06status\x12!\n" +
+	"\ftotal_blocks\x18\x05 \x01(\x05R\vtotalBlocks\x127\n" +
+	"\x06labels\x18\x06 \x03(\v2\x1f.lucario.EngineInfo.LabelsEntryR\x06labels\x12\x19\n" +
+	"\bpod_name\x18\a \x01(\tR\apodName\x12\x0e\n" +
+	"\x02dc\x18\b \x01(\tR\x02dc\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"*\n" +
+	"\x12ListEnginesRequest\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\"D\n" +
+	"\x13ListEnginesResponse\x12-\n" +
+	"\aengines\x18\x01 \x03(\v2\x13.lucario.EngineInfoR\aengines\"\"\n" +
+	"\x10GetEngineRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id2\x8a\x03\n" +
 	"\x0eLucarioService\x12H\n" +
 	"\vMatchPrefix\x12\x1b.lucario.MatchPrefixRequest\x1a\x1c.lucario.MatchPrefixResponse\x12W\n" +
 	"\x10GetInstanceCache\x12 .lucario.GetInstanceCacheRequest\x1a!.lucario.GetInstanceCacheResponse\x12N\n" +
-	"\rListInstances\x12\x1d.lucario.ListInstancesRequest\x1a\x1e.lucario.ListInstancesResponseB!Z\x1fgo.zoe.im/lucario/pkg/api/pb;pbb\x06proto3"
+	"\rListInstances\x12\x1d.lucario.ListInstancesRequest\x1a\x1e.lucario.ListInstancesResponse\x12H\n" +
+	"\vListEngines\x12\x1b.lucario.ListEnginesRequest\x1a\x1c.lucario.ListEnginesResponse\x12;\n" +
+	"\tGetEngine\x12\x19.lucario.GetEngineRequest\x1a\x13.lucario.EngineInfoB!Z\x1fgo.zoe.im/lucario/pkg/api/pb;pbb\x06proto3"
 
 var (
 	file_proto_lucario_proto_rawDescOnce sync.Once
@@ -456,7 +709,7 @@ func file_proto_lucario_proto_rawDescGZIP() []byte {
 	return file_proto_lucario_proto_rawDescData
 }
 
-var file_proto_lucario_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_proto_lucario_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_proto_lucario_proto_goTypes = []any{
 	(*MatchPrefixRequest)(nil),       // 0: lucario.MatchPrefixRequest
 	(*MatchPrefixResponse)(nil),      // 1: lucario.MatchPrefixResponse
@@ -466,21 +719,32 @@ var file_proto_lucario_proto_goTypes = []any{
 	(*ListInstancesRequest)(nil),     // 5: lucario.ListInstancesRequest
 	(*ListInstancesResponse)(nil),    // 6: lucario.ListInstancesResponse
 	(*InstanceInfo)(nil),             // 7: lucario.InstanceInfo
+	(*EngineInfo)(nil),               // 8: lucario.EngineInfo
+	(*ListEnginesRequest)(nil),       // 9: lucario.ListEnginesRequest
+	(*ListEnginesResponse)(nil),      // 10: lucario.ListEnginesResponse
+	(*GetEngineRequest)(nil),         // 11: lucario.GetEngineRequest
+	nil,                              // 12: lucario.EngineInfo.LabelsEntry
 }
 var file_proto_lucario_proto_depIdxs = []int32{
-	2, // 0: lucario.MatchPrefixResponse.results:type_name -> lucario.MatchResult
-	7, // 1: lucario.ListInstancesResponse.instances:type_name -> lucario.InstanceInfo
-	0, // 2: lucario.LucarioService.MatchPrefix:input_type -> lucario.MatchPrefixRequest
-	3, // 3: lucario.LucarioService.GetInstanceCache:input_type -> lucario.GetInstanceCacheRequest
-	5, // 4: lucario.LucarioService.ListInstances:input_type -> lucario.ListInstancesRequest
-	1, // 5: lucario.LucarioService.MatchPrefix:output_type -> lucario.MatchPrefixResponse
-	4, // 6: lucario.LucarioService.GetInstanceCache:output_type -> lucario.GetInstanceCacheResponse
-	6, // 7: lucario.LucarioService.ListInstances:output_type -> lucario.ListInstancesResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2,  // 0: lucario.MatchPrefixResponse.results:type_name -> lucario.MatchResult
+	7,  // 1: lucario.ListInstancesResponse.instances:type_name -> lucario.InstanceInfo
+	12, // 2: lucario.EngineInfo.labels:type_name -> lucario.EngineInfo.LabelsEntry
+	8,  // 3: lucario.ListEnginesResponse.engines:type_name -> lucario.EngineInfo
+	0,  // 4: lucario.LucarioService.MatchPrefix:input_type -> lucario.MatchPrefixRequest
+	3,  // 5: lucario.LucarioService.GetInstanceCache:input_type -> lucario.GetInstanceCacheRequest
+	5,  // 6: lucario.LucarioService.ListInstances:input_type -> lucario.ListInstancesRequest
+	9,  // 7: lucario.LucarioService.ListEngines:input_type -> lucario.ListEnginesRequest
+	11, // 8: lucario.LucarioService.GetEngine:input_type -> lucario.GetEngineRequest
+	1,  // 9: lucario.LucarioService.MatchPrefix:output_type -> lucario.MatchPrefixResponse
+	4,  // 10: lucario.LucarioService.GetInstanceCache:output_type -> lucario.GetInstanceCacheResponse
+	6,  // 11: lucario.LucarioService.ListInstances:output_type -> lucario.ListInstancesResponse
+	10, // 12: lucario.LucarioService.ListEngines:output_type -> lucario.ListEnginesResponse
+	8,  // 13: lucario.LucarioService.GetEngine:output_type -> lucario.EngineInfo
+	9,  // [9:14] is the sub-list for method output_type
+	4,  // [4:9] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_lucario_proto_init() }
@@ -494,7 +758,7 @@ func file_proto_lucario_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_lucario_proto_rawDesc), len(file_proto_lucario_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

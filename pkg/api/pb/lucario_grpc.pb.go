@@ -22,6 +22,8 @@ const (
 	LucarioService_MatchPrefix_FullMethodName      = "/lucario.LucarioService/MatchPrefix"
 	LucarioService_GetInstanceCache_FullMethodName = "/lucario.LucarioService/GetInstanceCache"
 	LucarioService_ListInstances_FullMethodName    = "/lucario.LucarioService/ListInstances"
+	LucarioService_ListEngines_FullMethodName      = "/lucario.LucarioService/ListEngines"
+	LucarioService_GetEngine_FullMethodName        = "/lucario.LucarioService/GetEngine"
 )
 
 // LucarioServiceClient is the client API for LucarioService service.
@@ -35,6 +37,10 @@ type LucarioServiceClient interface {
 	GetInstanceCache(ctx context.Context, in *GetInstanceCacheRequest, opts ...grpc.CallOption) (*GetInstanceCacheResponse, error)
 	// ListInstances returns all tracked engine instances and their stats.
 	ListInstances(ctx context.Context, in *ListInstancesRequest, opts ...grpc.CallOption) (*ListInstancesResponse, error)
+	// ListEngines returns all registered engines with metadata and cache stats.
+	ListEngines(ctx context.Context, in *ListEnginesRequest, opts ...grpc.CallOption) (*ListEnginesResponse, error)
+	// GetEngine returns a single engine by ID.
+	GetEngine(ctx context.Context, in *GetEngineRequest, opts ...grpc.CallOption) (*EngineInfo, error)
 }
 
 type lucarioServiceClient struct {
@@ -75,6 +81,26 @@ func (c *lucarioServiceClient) ListInstances(ctx context.Context, in *ListInstan
 	return out, nil
 }
 
+func (c *lucarioServiceClient) ListEngines(ctx context.Context, in *ListEnginesRequest, opts ...grpc.CallOption) (*ListEnginesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListEnginesResponse)
+	err := c.cc.Invoke(ctx, LucarioService_ListEngines_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *lucarioServiceClient) GetEngine(ctx context.Context, in *GetEngineRequest, opts ...grpc.CallOption) (*EngineInfo, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EngineInfo)
+	err := c.cc.Invoke(ctx, LucarioService_GetEngine_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LucarioServiceServer is the server API for LucarioService service.
 // All implementations must embed UnimplementedLucarioServiceServer
 // for forward compatibility.
@@ -86,6 +112,10 @@ type LucarioServiceServer interface {
 	GetInstanceCache(context.Context, *GetInstanceCacheRequest) (*GetInstanceCacheResponse, error)
 	// ListInstances returns all tracked engine instances and their stats.
 	ListInstances(context.Context, *ListInstancesRequest) (*ListInstancesResponse, error)
+	// ListEngines returns all registered engines with metadata and cache stats.
+	ListEngines(context.Context, *ListEnginesRequest) (*ListEnginesResponse, error)
+	// GetEngine returns a single engine by ID.
+	GetEngine(context.Context, *GetEngineRequest) (*EngineInfo, error)
 	mustEmbedUnimplementedLucarioServiceServer()
 }
 
@@ -104,6 +134,12 @@ func (UnimplementedLucarioServiceServer) GetInstanceCache(context.Context, *GetI
 }
 func (UnimplementedLucarioServiceServer) ListInstances(context.Context, *ListInstancesRequest) (*ListInstancesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListInstances not implemented")
+}
+func (UnimplementedLucarioServiceServer) ListEngines(context.Context, *ListEnginesRequest) (*ListEnginesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListEngines not implemented")
+}
+func (UnimplementedLucarioServiceServer) GetEngine(context.Context, *GetEngineRequest) (*EngineInfo, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetEngine not implemented")
 }
 func (UnimplementedLucarioServiceServer) mustEmbedUnimplementedLucarioServiceServer() {}
 func (UnimplementedLucarioServiceServer) testEmbeddedByValue()                        {}
@@ -180,6 +216,42 @@ func _LucarioService_ListInstances_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LucarioService_ListEngines_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListEnginesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LucarioServiceServer).ListEngines(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LucarioService_ListEngines_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LucarioServiceServer).ListEngines(ctx, req.(*ListEnginesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _LucarioService_GetEngine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetEngineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LucarioServiceServer).GetEngine(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LucarioService_GetEngine_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LucarioServiceServer).GetEngine(ctx, req.(*GetEngineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LucarioService_ServiceDesc is the grpc.ServiceDesc for LucarioService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -198,6 +270,14 @@ var LucarioService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListInstances",
 			Handler:    _LucarioService_ListInstances_Handler,
+		},
+		{
+			MethodName: "ListEngines",
+			Handler:    _LucarioService_ListEngines_Handler,
+		},
+		{
+			MethodName: "GetEngine",
+			Handler:    _LucarioService_GetEngine_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

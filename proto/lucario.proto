@@ -14,6 +14,12 @@ service LucarioService {
 
   // ListInstances returns all tracked engine instances and their stats.
   rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
+
+  // ListEngines returns all registered engines with metadata and cache stats.
+  rpc ListEngines(ListEnginesRequest) returns (ListEnginesResponse);
+
+  // GetEngine returns a single engine by ID.
+  rpc GetEngine(GetEngineRequest) returns (EngineInfo);
 }
 
 message MatchPrefixRequest {
@@ -52,4 +58,29 @@ message ListInstancesResponse {
 message InstanceInfo {
   string instance_id = 1;
   int32 total_blocks = 2;
+}
+
+// Engine APIs
+
+message EngineInfo {
+  string id = 1;
+  string address = 2;
+  string model = 3;
+  string status = 4;
+  int32 total_blocks = 5;
+  map<string, string> labels = 6;
+  string pod_name = 7;
+  string dc = 8;
+}
+
+message ListEnginesRequest {
+  string model = 1; // optional: filter by model
+}
+
+message ListEnginesResponse {
+  repeated EngineInfo engines = 1;
+}
+
+message GetEngineRequest {
+  string id = 1;
 }
