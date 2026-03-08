@@ -21,7 +21,7 @@ function formatTime(date: Date | null) {
 
 export function Header({ connected, autoRefresh, setAutoRefresh, lastUpdated, onRefresh, theme, setTheme }: HeaderProps) {
   return (
-    <header className="flex items-center justify-between border-b border-border px-6 py-4">
+    <header className="flex items-center justify-between border-b border-border/60 px-6 py-4">
       <div className="flex items-center gap-3">
         <Activity className="h-6 w-6 text-blue-500" />
         <h1 className="text-xl font-bold tracking-tight">Lucario</h1>

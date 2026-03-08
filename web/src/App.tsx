@@ -28,7 +28,7 @@ export default function App() {
           </div>
         )}
         <Tabs defaultValue="engines" className="space-y-4">
-          <TabsList className="border border-border">
+          <TabsList className="border border-border/60">
             <TabsTrigger value="engines">Engines</TabsTrigger>
             <TabsTrigger value="prefix-match">Prefix Match</TabsTrigger>
           </TabsList>

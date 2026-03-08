@@ -79,7 +79,7 @@ export function ModelView({ engines, loading }: ModelViewProps) {
         return (
           <Card key={g.model} className="bg-card border-border overflow-hidden">
             <button
-              className="flex w-full items-center gap-3 px-5 py-3.5 text-left hover:bg-zinc-800/30 transition-colors"
+              className="flex w-full items-center gap-3 px-5 py-3.5 text-left hover:bg-muted/50 transition-colors"
               onClick={() => toggle(g.model)}
             >
               {isCollapsed ? (
@@ -96,7 +96,7 @@ export function ModelView({ engines, loading }: ModelViewProps) {
               </Badge>
             </button>
             {!isCollapsed && (
-              <CardContent className="p-0 border-t border-border">
+              <CardContent className="p-0 border-t border-border/50">
                 <InstanceTable engines={g.engines} />
               </CardContent>
             )}
