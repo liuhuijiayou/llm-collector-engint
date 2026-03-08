@@ -4,9 +4,11 @@ import { OverviewCards } from "./components/OverviewCards";
 import { ModelView } from "./components/ModelView";
 import { PrefixMatch } from "./components/PrefixMatch";
 import { useEngines } from "./hooks/useEngines";
+import { useTheme } from "./hooks/useTheme";
 
 export default function App() {
   const { engines, loading, error, connected, lastUpdated, autoRefresh, setAutoRefresh, refresh } = useEngines();
+  const { theme, setTheme } = useTheme();
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -16,6 +18,8 @@ export default function App() {
         setAutoRefresh={setAutoRefresh}
         lastUpdated={lastUpdated}
         onRefresh={refresh}
+        theme={theme}
+        setTheme={setTheme}
       />
       <main className="mx-auto max-w-7xl px-6 py-6 space-y-6">
         {error && (
@@ -24,7 +28,7 @@ export default function App() {
           </div>
         )}
         <Tabs defaultValue="engines" className="space-y-4">
-          <TabsList className="bg-zinc-900 border border-border">
+          <TabsList className="border border-border">
             <TabsTrigger value="engines">Engines</TabsTrigger>
             <TabsTrigger value="prefix-match">Prefix Match</TabsTrigger>
           </TabsList>

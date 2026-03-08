@@ -1,5 +1,8 @@
 import { Activity, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ThemeToggle } from "./ThemeToggle";
+
+type Theme = "dark" | "light" | "system";
 
 interface HeaderProps {
   connected: boolean;
@@ -7,6 +10,8 @@ interface HeaderProps {
   setAutoRefresh: (v: boolean) => void;
   lastUpdated: Date | null;
   onRefresh: () => void;
+  theme: Theme;
+  setTheme: (t: Theme) => void;
 }
 
 function formatTime(date: Date | null) {
@@ -14,7 +19,7 @@ function formatTime(date: Date | null) {
   return date.toLocaleTimeString();
 }
 
-export function Header({ connected, autoRefresh, setAutoRefresh, lastUpdated, onRefresh }: HeaderProps) {
+export function Header({ connected, autoRefresh, setAutoRefresh, lastUpdated, onRefresh, theme, setTheme }: HeaderProps) {
   return (
     <header className="flex items-center justify-between border-b border-border px-6 py-4">
       <div className="flex items-center gap-3">
@@ -29,6 +34,7 @@ export function Header({ connected, autoRefresh, setAutoRefresh, lastUpdated, on
       </div>
       <div className="flex items-center gap-4 text-sm text-muted-foreground">
         <span className="font-mono">{formatTime(lastUpdated)}</span>
+        <ThemeToggle theme={theme} setTheme={setTheme} />
         <Button
           variant={autoRefresh ? "secondary" : "outline"}
           size="sm"

@@ -90,10 +90,11 @@ func main() {
 			os.Exit(1)
 		}
 		var staticEngines []engine.Engine
-		for id, endpoint := range engineDefs {
+		for _, spec := range engineDefs {
 			staticEngines = append(staticEngines, engine.Engine{
-				ID:              id,
-				KVEventEndpoint: endpoint,
+				ID:              spec.ID,
+				Model:           spec.Model,
+				KVEventEndpoint: spec.Endpoint,
 				Status:          engine.EngineStatusHealthy,
 			})
 		}
@@ -147,19 +148,34 @@ func main() {
 	logger.Info("lucario stopped")
 }
 
-func parseEngines(s string) (map[string]string, error) {
-	result := make(map[string]string)
+type engineSpec struct {
+	ID       string
+	Endpoint string
+	Model    string
+}
+
+func parseEngines(s string) ([]engineSpec, error) {
+	var result []engineSpec
 	if s == "" {
 		return result, nil
 	}
 
 	for _, pair := range strings.Split(s, ",") {
 		pair = strings.TrimSpace(pair)
+		// Format: [model/]id=endpoint
 		parts := strings.SplitN(pair, "=", 2)
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			return nil, fmt.Errorf("invalid engine spec %q: expected id=endpoint", pair)
+			return nil, fmt.Errorf("invalid engine spec %q: expected [model/]id=endpoint", pair)
 		}
-		result[parts[0]] = parts[1]
+		spec := engineSpec{Endpoint: parts[1]}
+		namePart := parts[0]
+		if idx := strings.Index(namePart, "/"); idx >= 0 {
+			spec.Model = namePart[:idx]
+			spec.ID = namePart[idx+1:]
+		} else {
+			spec.ID = namePart
+		}
+		result = append(result, spec)
 	}
 	return result, nil
 }
