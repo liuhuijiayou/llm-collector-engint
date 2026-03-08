@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lucario
+  labels:
+    app: lucario
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lucario
+  template:
+    metadata:
+      labels:
+        app: lucario
+    spec:
+      containers:
+      - name: lucario
+        image: lucario:latest
+        args:
+        - --kubeconfig=
+        - --namespace=default
+        - --listen=:50051
+        - --http-listen=:8080
+        ports:
+        - name: grpc
+          containerPort: 50051
+        - name: http
+          containerPort: 8080
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lucario
+  labels:
+    app: lucario
+spec:
+  selector:
+    app: lucario
+  ports:
+  - name: grpc
+    port: 50051
+    targetPort: grpc
+  - name: http
+    port: 8080
+    targetPort: http
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lucario
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lucario
+subjects:
+- kind: ServiceAccount
+  name: default
+  namespace: default
+roleRef:
+  kind: ClusterRole
+  name: lucario
+  apiGroup: rbac.authorization.k8s.io
