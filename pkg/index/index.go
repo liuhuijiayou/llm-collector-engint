@@ -6,6 +6,13 @@ import (
 	"sync"
 )
 
+// Observer receives notifications about index mutations.
+type Observer interface {
+	OnBlockStored(instanceID string, instanceBlockCount int, totalInstances int)
+	OnBlockRemoved(instanceID string, instanceBlockCount int, totalInstances int)
+	OnAllBlocksCleared(instanceID string, totalInstances int)
+}
+
 // BlockInfo tracks which instances hold a particular block.
 type BlockInfo struct {
 	Instances map[string]struct{} // set of instance IDs
@@ -35,6 +42,7 @@ type Index struct {
 	mu        sync.RWMutex
 	blocks    map[int64]*BlockInfo
 	instances map[string]*InstanceBlocks
+	observer  Observer
 }
 
 // New creates a new empty Index.
@@ -43,6 +51,13 @@ func New() *Index {
 		blocks:    make(map[int64]*BlockInfo),
 		instances: make(map[string]*InstanceBlocks),
 	}
+}
+
+// SetObserver sets an optional observer that is notified on index mutations.
+func (idx *Index) SetObserver(obs Observer) {
+	idx.mu.Lock()
+	idx.observer = obs
+	idx.mu.Unlock()
 }
 
 func (idx *Index) getOrCreateInstance(instanceID string) *InstanceBlocks {
@@ -66,7 +81,6 @@ func (idx *Index) getOrCreateBlock(hash int64) *BlockInfo {
 // HandleBlockStored adds blocks to the index for the given instance.
 func (idx *Index) HandleBlockStored(instanceID string, blockHashes []int64) {
 	idx.mu.Lock()
-	defer idx.mu.Unlock()
 
 	ib := idx.getOrCreateInstance(instanceID)
 	for _, hash := range blockHashes {
@@ -74,15 +88,23 @@ func (idx *Index) HandleBlockStored(instanceID string, blockHashes []int64) {
 		bi.Instances[instanceID] = struct{}{}
 		ib.Blocks[hash] = struct{}{}
 	}
+	blockCount := len(ib.Blocks)
+	instanceCount := len(idx.instances)
+	obs := idx.observer
+	idx.mu.Unlock()
+
+	if obs != nil {
+		obs.OnBlockStored(instanceID, blockCount, instanceCount)
+	}
 }
 
 // HandleBlockRemoved removes blocks from the index for the given instance.
 func (idx *Index) HandleBlockRemoved(instanceID string, blockHashes []int64) {
 	idx.mu.Lock()
-	defer idx.mu.Unlock()
 
 	ib, ok := idx.instances[instanceID]
 	if !ok {
+		idx.mu.Unlock()
 		return
 	}
 
@@ -95,15 +117,23 @@ func (idx *Index) HandleBlockRemoved(instanceID string, blockHashes []int64) {
 			}
 		}
 	}
+	blockCount := len(ib.Blocks)
+	instanceCount := len(idx.instances)
+	obs := idx.observer
+	idx.mu.Unlock()
+
+	if obs != nil {
+		obs.OnBlockRemoved(instanceID, blockCount, instanceCount)
+	}
 }
 
 // HandleAllBlocksCleared removes all blocks for the given instance.
 func (idx *Index) HandleAllBlocksCleared(instanceID string) {
 	idx.mu.Lock()
-	defer idx.mu.Unlock()
 
 	ib, ok := idx.instances[instanceID]
 	if !ok {
+		idx.mu.Unlock()
 		return
 	}
 
@@ -117,6 +147,13 @@ func (idx *Index) HandleAllBlocksCleared(instanceID string) {
 	}
 
 	delete(idx.instances, instanceID)
+	instanceCount := len(idx.instances)
+	obs := idx.observer
+	idx.mu.Unlock()
+
+	if obs != nil {
+		obs.OnAllBlocksCleared(instanceID, instanceCount)
+	}
 }
 
 // MatchPrefix finds instances that match the longest consecutive prefix
