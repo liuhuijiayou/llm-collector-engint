@@ -9,6 +9,7 @@ bin/
 *.test
 *.out
 coverage.txt
+*.coverprofile
 
 # IDE
 .idea/
@@ -23,3 +24,8 @@ Thumbs.db
 # Go
 vendor/
 lucario
+
+# Local configuration
+.env
+.env.*
+!.env.example

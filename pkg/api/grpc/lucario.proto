@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package lucario;
+
+option go_package = "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/grpc/pb;pb";
+
+service LucarioService {
+}

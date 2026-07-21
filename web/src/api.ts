@@ -1,36 +1,28 @@
-import type { EnginesResponse, InstancesResponse, MatchRequest, MatchResponse } from "./types";
+export type Instance = { instanceId?: string; instance_id?: string; totalBlocks?: number; total_blocks?: number };
 
-const BASE = "";
-
-async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${url}`, init);
-  if (!res.ok) {
-    throw new Error(`API error: ${res.status} ${res.statusText}`);
-  }
-  return res.json() as Promise<T>;
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init);
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  return response.json() as Promise<T>;
 }
 
-export async function listEngines(): Promise<EnginesResponse> {
-  return fetchJSON<EnginesResponse>("/v1/engines");
+export async function listInstances(): Promise<Instance[]> {
+  const data = await request<{ instances?: Instance[] }>("/v1/instances");
+  return data.instances ?? [];
 }
 
-export async function listInstances(): Promise<InstancesResponse> {
-  return fetchJSON<InstancesResponse>("/v1/instances");
+export function matchPrefix(blockHashes: number[]) {
+  return request<{ results?: { instanceId?: string; instance_id?: string; matchedBlocks?: number; matched_blocks?: number; matchRatio?: number; match_ratio?: number }[] }>(
+    "/v1/match_prefix",
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ block_hashes: blockHashes }) },
+  );
 }
 
-export async function matchPrefix(req: MatchRequest): Promise<MatchResponse> {
-  return fetchJSON<MatchResponse>("/v1/match_prefix", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(req),
-  });
+export function metricSnapshot(instanceID: string) {
+  return request<{ values?: Record<string, number> }>(`/v1/metrics/instances/${encodeURIComponent(instanceID)}`);
 }
 
-export async function healthCheck(): Promise<boolean> {
-  try {
-    const res = await fetch(`${BASE}/healthz`);
-    return res.ok;
-  } catch {
-    return false;
-  }
+export function metricSeries(instanceID: string, name: string, fromMs: number, toMs: number) {
+  const query = new URLSearchParams({ name, from_ms: String(fromMs), to_ms: String(toMs) });
+  return request<{ samples?: { timestampMs?: number; timestamp_ms?: number; value: number }[] }>(`/v1/metrics/instances/${encodeURIComponent(instanceID)}?${query}`);
 }

@@ -1,390 +1,360 @@
-// Package consumer implements a ZMQ event consumer that connects to
-// SGLang engine instances and processes KV cache events.
+// Package consumer consumes and dispatches Lucario Kafka events.
 package consumer
 
 import (
 	"context"
-	"encoding/binary"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
-	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	zmq "github.com/go-zeromq/zmq4"
-	"github.com/vmihailenco/msgpack/v5"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/metrics"
+	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 )
 
-const (
-	initialBackoff = 1 * time.Second
-	maxBackoff     = 30 * time.Second
-)
-
-// EventHandler is the interface for processing KV cache events.
-type EventHandler interface {
-	OnBlockStored(instanceID string, blockHashes []int64, parentBlockHash *int64, tokenIDs []int, blockSize int, loraID *int, medium string)
-	OnBlockRemoved(instanceID string, blockHashes []int64, medium string)
-	OnAllBlocksCleared(instanceID string)
-}
-
-// MetricsObserver receives consumer lifecycle notifications for metrics.
-type MetricsObserver interface {
-	OnMessageReceived(instanceID string)
-	OnError(instanceID string)
-	OnConnected(instanceID string)
-	OnDisconnected(instanceID string)
-	OnReconnect(instanceID string)
-}
-
-// Consumer connects to a SGLang instance's ZMQ PUB endpoint and
-// consumes KV cache events with automatic reconnection.
 type Consumer struct {
-	instanceID string
-	endpoint   string
-	handler    EventHandler
-	metrics    MetricsObserver
-	logger     *slog.Logger
-	connected  atomic.Bool
-	msgCount   atomic.Int64
+	consumer  fwkafka.KsKafkaConsumer
+	kv        *kvcache.Service
+	metrics   *metrics.Service
+	claim     *claim
+	committer *committer
+	closing   atomic.Bool
 }
 
-// NewConsumer creates a new consumer for the given SGLang instance.
-func NewConsumer(instanceID, endpoint string, handler EventHandler, logger *slog.Logger) *Consumer {
-	return &Consumer{
-		instanceID: instanceID,
-		endpoint:   endpoint,
-		handler:    handler,
-		logger:     logger.With("instance", instanceID),
+func New(topic, group, bizdef string, commitBatchSize int, commitInterval time.Duration, partitionQueueCapacity int, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
+	if commitBatchSize <= 0 || commitInterval <= 0 || partitionQueueCapacity <= 0 {
+		return nil, fmt.Errorf("kafka commit batch size, interval, and partition queue capacity must be positive")
+	}
+	c := &Consumer{kv: kv, metrics: metrics, committer: newCommitter(commitBatchSize, commitInterval)}
+	c.claim = &claim{prepare: c.prepare, committer: c.committer, partitionQueueCapacity: partitionQueueCapacity}
+	consumer, err := fwkafka.NewKsKafkaConsumerWithParameter(fwkafka.ConsumerParameter{
+		BizDif: bizdef, Name: "lucario", Topic: topic, GroupID: group,
+		ManualClaim: c.claim, ManualCommit: true, ManualMark: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.consumer = consumer
+	return c, nil
+}
+
+func (c *Consumer) Start() error {
+	c.committer.start()
+	c.consumer.Start()
+	if c.closing.Load() {
+		return nil
+	}
+	return fmt.Errorf("kafka consumer stopped unexpectedly")
+}
+
+func (c *Consumer) Close() error {
+	c.closing.Store(true)
+	err := c.consumer.Close()
+	if c.claim != nil {
+		c.claim.wait()
+	}
+	c.committer.stop()
+	return err
+}
+
+func (c *Consumer) Dispatch(value []byte) events.Result {
+	return c.prepare(value).handle()
+}
+
+type preparedEvent struct {
+	typeName string
+	handle   func() events.Result
+}
+
+func (c *Consumer) prepare(value []byte) preparedEvent {
+	var event events.Envelope
+	if err := json.Unmarshal(value, &event); err != nil {
+		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
+	}
+	if err := event.Validate(); err != nil {
+		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
+	}
+	switch event.Type {
+	case events.TypeKV:
+		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.kv.Handle(*event.KV) }}
+	case events.TypeMetrics:
+		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.metrics.Handle(*event.Metrics) }}
+	default:
+		return preparedEvent{handle: func() events.Result {
+			return events.Result{Disposition: events.Drop, Err: fmt.Errorf("unknown event type %q", event.Type)}
+		}}
 	}
 }
 
-// SetMetrics sets the metrics observer for this consumer.
-func (c *Consumer) SetMetrics(m MetricsObserver) {
-	c.metrics = m
+type claim struct {
+	dispatch               func([]byte) events.Result
+	prepare                func([]byte) preparedEvent
+	committer              *committer
+	partitionQueueCapacity int
+	mu                     sync.Mutex
+	states                 map[partitionKey]*partitionState
+	wg                     sync.WaitGroup
 }
 
-// IsConnected returns whether the consumer is currently connected.
-func (c *Consumer) IsConnected() bool {
-	return c.connected.Load()
+func (c *claim) Consume(value []byte, ctx fwkafka.MessageContext, session fwkafka.KSConsumerSession) {
+	c.enqueue(value, ctx, session)
 }
 
-// MessageCount returns the total messages processed.
-func (c *Consumer) MessageCount() int64 {
-	return c.msgCount.Load()
+func (c *claim) enqueue(value []byte, ctx fwkafka.MessageContext, session kafkaSession) {
+	prepared := c.prepare(value)
+	c.state(ctx, session).enqueue(&queuedEvent{value: value, ctx: ctx, preparedEvent: prepared})
 }
 
-// Run starts consuming events with automatic reconnection.
-// It blocks until the context is cancelled.
-func (c *Consumer) Run(ctx context.Context) error {
-	backoff := initialBackoff
+func (c *claim) consume(value []byte, ctx fwkafka.MessageContext, session kafkaSession) {
+	if c.process(value, ctx, session, func() events.Result { return c.dispatch(value) }) {
+		c.committer.mark(session, ctx)
+	}
+}
 
+func (c *claim) process(value []byte, ctx fwkafka.MessageContext, session kafkaSession, handle func() events.Result) bool {
+	delay := 100 * time.Millisecond
+	attempt := 0
 	for {
-		if ctx.Err() != nil {
-			return nil
+		result := handle()
+		switch result.Disposition {
+		case events.Ack:
+			return true
+		case events.Drop:
+			slog.Error("drop Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "payload_bytes", len(value), "payload_sha256", fmt.Sprintf("%x", sha256.Sum256(value)))
+			return true
+		case events.Retry:
+			attempt++
+			slog.Error("retry Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "attempt", attempt, "retry_after", delay)
+		default:
+			result.Err = fmt.Errorf("invalid Kafka event disposition %d", result.Disposition)
+			attempt++
+			slog.Error("retry Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "attempt", attempt, "retry_after", delay)
 		}
-
-		err := c.consumeLoop(ctx)
-		if ctx.Err() != nil {
-			c.logger.Info("consumer shutting down")
-			return nil
+		if !wait(session.Context(), delay) {
+			return false
 		}
-
-		// Connection failed or lost — record error and reconnect.
-		c.setConnected(false)
-		if c.metrics != nil {
-			c.metrics.OnError(c.instanceID)
-		}
-
-		c.logger.Warn("consumer disconnected, will reconnect",
-			"error", err,
-			"backoff", backoff,
-		)
-
-		// Wait with backoff, respecting context cancellation.
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(backoff):
-		}
-
-		// Exponential backoff.
-		backoff = time.Duration(math.Min(
-			float64(backoff)*2,
-			float64(maxBackoff),
-		))
-
-		if c.metrics != nil {
-			c.metrics.OnReconnect(c.instanceID)
-		}
-		c.logger.Info("attempting reconnection", "endpoint", c.endpoint)
+		delay = min(delay*2, 5*time.Second)
 	}
 }
 
-func (c *Consumer) consumeLoop(ctx context.Context) error {
-	sub := zmq.NewSub(ctx)
-	defer sub.Close()
-
-	if err := sub.SetOption(zmq.OptionSubscribe, ""); err != nil {
-		return fmt.Errorf("set subscribe option: %w", err)
-	}
-
-	if err := sub.Dial(c.endpoint); err != nil {
-		return fmt.Errorf("connect to %s: %w", c.endpoint, err)
-	}
-
-	c.logger.Info("connected to ZMQ endpoint", "endpoint", c.endpoint)
-	c.setConnected(true)
-
-	for {
-		msg, err := sub.Recv()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("recv: %w", err)
-		}
-
-		c.msgCount.Add(1)
-		if c.metrics != nil {
-			c.metrics.OnMessageReceived(c.instanceID)
-		}
-
-		if err := c.processMessage(msg); err != nil {
-			c.logger.Error("process message error", "error", err)
-			if c.metrics != nil {
-				c.metrics.OnError(c.instanceID)
-			}
-		}
-	}
+type partitionKey struct {
+	topic     string
+	partition int32
+	ctx       context.Context
 }
 
-func (c *Consumer) setConnected(v bool) {
-	c.connected.Store(v)
-	if c.metrics == nil {
+type partitionState struct {
+	claim   *claim
+	session kafkaSession
+	key     partitionKey
+	mu      sync.Mutex
+	slots   chan struct{}
+	queues  map[string][]*queuedEvent
+	running map[string]bool
+	pending []*queuedEvent
+}
+
+type queuedEvent struct {
+	preparedEvent
+	value []byte
+	ctx   fwkafka.MessageContext
+	done  bool
+}
+
+func (c *claim) state(ctx fwkafka.MessageContext, session kafkaSession) *partitionState {
+	key := partitionKey{topic: ctx.Topic, partition: ctx.Partition, ctx: session.Context()}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.states == nil {
+		c.states = make(map[partitionKey]*partitionState)
+	}
+	if state := c.states[key]; state != nil {
+		return state
+	}
+	state := &partitionState{claim: c, session: session, key: key, slots: make(chan struct{}, c.partitionQueueCapacity), queues: make(map[string][]*queuedEvent), running: make(map[string]bool)}
+	c.states[key] = state
+	go func() {
+		<-key.ctx.Done()
+		c.committer.commitSession(session)
+		c.mu.Lock()
+		delete(c.states, key)
+		c.mu.Unlock()
+	}()
+	return state
+}
+
+func (s *partitionState) enqueue(event *queuedEvent) {
+	select {
+	case s.slots <- struct{}{}:
+	case <-s.session.Context().Done():
 		return
 	}
-	if v {
-		c.metrics.OnConnected(c.instanceID)
-	} else {
-		c.metrics.OnDisconnected(c.instanceID)
+	s.mu.Lock()
+	s.pending = append(s.pending, event)
+	s.queues[event.typeName] = append(s.queues[event.typeName], event)
+	if !s.running[event.typeName] {
+		s.running[event.typeName] = true
+		s.claim.wg.Add(1)
+		go s.run(event.typeName)
+	}
+	s.mu.Unlock()
+}
+
+func (s *partitionState) run(typeName string) {
+	defer s.claim.wg.Done()
+	for {
+		s.mu.Lock()
+		queue := s.queues[typeName]
+		if len(queue) == 0 || s.session.Context().Err() != nil {
+			delete(s.queues, typeName)
+			delete(s.running, typeName)
+			s.mu.Unlock()
+			return
+		}
+		event := queue[0]
+		s.queues[typeName] = queue[1:]
+		s.mu.Unlock()
+
+		if !s.claim.process(event.value, event.ctx, s.session, event.handle) {
+			return
+		}
+		s.complete(event)
 	}
 }
 
-// processMessage handles a ZMQ multipart message.
-// Wire format: [topic_bytes, seq_bytes(8), msgpack_payload]
-func (c *Consumer) processMessage(msg zmq.Msg) error {
-	if len(msg.Frames) < 3 {
-		return fmt.Errorf("expected at least 3 frames, got %d", len(msg.Frames))
+func (s *partitionState) complete(event *queuedEvent) {
+	s.mu.Lock()
+	event.done = true
+	var completed []*queuedEvent
+	for len(s.pending) > 0 && s.pending[0].done {
+		completed = append(completed, s.pending[0])
+		s.pending = s.pending[1:]
 	}
-
-	// Frame 0: topic (ignored for now)
-	// Frame 1: sequence number (8 bytes, little-endian uint64)
-	if len(msg.Frames[1]) != 8 {
-		return fmt.Errorf("expected 8-byte sequence, got %d bytes", len(msg.Frames[1]))
+	s.mu.Unlock()
+	for _, event := range completed {
+		s.claim.committer.mark(s.session, event.ctx)
 	}
-	seq := binary.BigEndian.Uint64(msg.Frames[1])
-	_ = seq // Available for ordering/dedup if needed.
-
-	// Frame 2: msgpack payload (EventBatch)
-	return c.decodeEventBatch(msg.Frames[2])
+	for range completed {
+		<-s.slots
+	}
 }
 
-// decodeEventBatch decodes a msgpack-encoded EventBatch.
-// EventBatch is encoded as an array: [ts, events, attn_dp_rank]
-// Each event is a tagged struct: [type_tag_string, fields_array]
-func (c *Consumer) decodeEventBatch(data []byte) error {
-	var batch []interface{}
-	if err := msgpack.Unmarshal(data, &batch); err != nil {
-		return fmt.Errorf("unmarshal event batch: %w", err)
-	}
+func (c *claim) wait() {
+	c.wg.Wait()
+}
 
-	if len(batch) < 2 {
-		return fmt.Errorf("event batch too short: %d elements", len(batch))
-	}
+type kafkaSession interface {
+	Context() context.Context
+	MarkOffsetByContext(fwkafka.MessageContext)
+	Commit()
+}
 
-	events, ok := batch[1].([]interface{})
-	if !ok {
-		return fmt.Errorf("events field is not an array: %T", batch[1])
-	}
+type committer struct {
+	mu        sync.Mutex
+	sessions  map[context.Context]*sessionMarks
+	dirty     int
+	batch     int
+	interval  time.Duration
+	stopCh    chan struct{}
+	done      chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once
+}
 
-	for _, event := range events {
-		if err := c.decodeEvent(event); err != nil {
-			c.logger.Warn("skip event", "error", err)
+type sessionMarks struct {
+	session kafkaSession
+	dirty   int
+}
+
+func newCommitter(batch int, interval time.Duration) *committer {
+	return &committer{sessions: make(map[context.Context]*sessionMarks), batch: batch, interval: interval, stopCh: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (c *committer) start() {
+	c.startOnce.Do(func() { go c.run() })
+}
+
+func (c *committer) run() {
+	ticker := time.NewTicker(c.interval)
+	defer ticker.Stop()
+	defer close(c.done)
+	for {
+		select {
+		case <-ticker.C:
+			c.commit()
+		case <-c.stopCh:
+			c.commit()
+			return
 		}
 	}
-
-	return nil
 }
 
-// decodeEvent decodes a single tagged event.
-// msgspec with tag=True + array_like=True encodes as:
-//
-//	[type_tag, field1, field2, ...]  (flat array, tag is first element)
-func (c *Consumer) decodeEvent(raw interface{}) error {
-	arr, ok := raw.([]interface{})
-	if !ok || len(arr) < 1 {
-		return fmt.Errorf("event is not an array: %T", raw)
+func (c *committer) mark(session kafkaSession, ctx fwkafka.MessageContext) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if session.Context().Err() != nil {
+		return
 	}
-
-	tag, ok := arr[0].(string)
-	if !ok {
-		return fmt.Errorf("event tag is not a string: %T", arr[0])
+	session.MarkOffsetByContext(ctx)
+	marks := c.sessions[session.Context()]
+	if marks == nil {
+		marks = &sessionMarks{session: session}
+		c.sessions[session.Context()] = marks
 	}
-
-	// Fields are everything after the tag.
-	fields := arr[1:]
-
-	switch tag {
-	case "BlockStored":
-		return c.handleBlockStored(fields)
-	case "BlockRemoved":
-		return c.handleBlockRemoved(fields)
-	case "AllBlocksCleared":
-		c.handler.OnAllBlocksCleared(c.instanceID)
-		return nil
-	default:
-		c.logger.Debug("unknown event type", "tag", tag)
-		return nil
+	marks.dirty++
+	c.dirty++
+	if c.dirty >= c.batch {
+		c.commitLocked()
 	}
 }
 
-// handleBlockStored processes a BlockStored event.
-// Fields: [block_hashes, parent_block_hash, token_ids, block_size, lora_id, medium]
-func (c *Consumer) handleBlockStored(fields []interface{}) error {
-	if len(fields) < 4 {
-		return fmt.Errorf("BlockStored: expected at least 4 fields, got %d", len(fields))
-	}
-
-	blockHashes, err := toInt64Slice(fields[0])
-	if err != nil {
-		return fmt.Errorf("BlockStored.block_hashes: %w", err)
-	}
-
-	var parentBlockHash *int64
-	if fields[1] != nil {
-		v, err := toInt64(fields[1])
-		if err != nil {
-			return fmt.Errorf("BlockStored.parent_block_hash: %w", err)
-		}
-		parentBlockHash = &v
-	}
-
-	tokenIDs, err := toIntSlice(fields[2])
-	if err != nil {
-		return fmt.Errorf("BlockStored.token_ids: %w", err)
-	}
-
-	blockSize, err := toInt(fields[3])
-	if err != nil {
-		return fmt.Errorf("BlockStored.block_size: %w", err)
-	}
-
-	var loraID *int
-	if len(fields) > 4 && fields[4] != nil {
-		v, err := toInt(fields[4])
-		if err != nil {
-			return fmt.Errorf("BlockStored.lora_id: %w", err)
-		}
-		loraID = &v
-	}
-
-	var medium string
-	if len(fields) > 5 {
-		if s, ok := fields[5].(string); ok {
-			medium = s
-		}
-	}
-
-	c.handler.OnBlockStored(c.instanceID, blockHashes, parentBlockHash, tokenIDs, blockSize, loraID, medium)
-	return nil
+func (c *committer) commit() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.commitLocked()
 }
 
-// handleBlockRemoved processes a BlockRemoved event.
-// Fields: [block_hashes, medium]
-func (c *Consumer) handleBlockRemoved(fields []interface{}) error {
-	if len(fields) < 1 {
-		return fmt.Errorf("BlockRemoved: expected at least 1 field, got %d", len(fields))
+func (c *committer) commitLocked() {
+	if c.dirty == 0 {
+		return
 	}
-
-	blockHashes, err := toInt64Slice(fields[0])
-	if err != nil {
-		return fmt.Errorf("BlockRemoved.block_hashes: %w", err)
+	for key, marks := range c.sessions {
+		marks.session.Commit()
+		delete(c.sessions, key)
 	}
-
-	var medium string
-	if len(fields) > 1 {
-		if s, ok := fields[1].(string); ok {
-			medium = s
-		}
-	}
-
-	c.handler.OnBlockRemoved(c.instanceID, blockHashes, medium)
-	return nil
+	c.dirty = 0
 }
 
-// Type conversion helpers for msgpack decoded values.
-
-func toInt64Slice(v interface{}) ([]int64, error) {
-	arr, ok := v.([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("not an array: %T", v)
+func (c *committer) commitSession(session kafkaSession) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	marks := c.sessions[session.Context()]
+	if marks == nil {
+		return
 	}
-	result := make([]int64, len(arr))
-	for i, elem := range arr {
-		val, err := toInt64(elem)
-		if err != nil {
-			return nil, fmt.Errorf("element %d: %w", i, err)
-		}
-		result[i] = val
-	}
-	return result, nil
+	marks.session.Commit()
+	c.dirty -= marks.dirty
+	delete(c.sessions, session.Context())
 }
 
-func toInt64(v interface{}) (int64, error) {
-	switch val := v.(type) {
-	case int64:
-		return val, nil
-	case int8:
-		return int64(val), nil
-	case int16:
-		return int64(val), nil
-	case int32:
-		return int64(val), nil
-	case uint8:
-		return int64(val), nil
-	case uint16:
-		return int64(val), nil
-	case uint32:
-		return int64(val), nil
-	case uint64:
-		return int64(val), nil
-	case float64:
-		return int64(val), nil
-	default:
-		return 0, fmt.Errorf("cannot convert %T to int64", v)
-	}
+func (c *committer) stop() {
+	c.start()
+	c.stopOnce.Do(func() { close(c.stopCh) })
+	<-c.done
 }
 
-func toIntSlice(v interface{}) ([]int, error) {
-	arr, ok := v.([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("not an array: %T", v)
+func wait(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
-	result := make([]int, len(arr))
-	for i, elem := range arr {
-		val, err := toInt(elem)
-		if err != nil {
-			return nil, fmt.Errorf("element %d: %w", i, err)
-		}
-		result[i] = val
-	}
-	return result, nil
-}
-
-func toInt(v interface{}) (int, error) {
-	val, err := toInt64(v)
-	if err != nil {
-		return 0, err
-	}
-	return int(val), nil
 }
