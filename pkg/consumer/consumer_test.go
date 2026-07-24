@@ -9,6 +9,7 @@ import (
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 type fakeSession struct {
@@ -150,7 +151,8 @@ func TestClaimRunsDifferentTypesConcurrentlyAndMarksInOrder(t *testing.T) {
 	committer := newCommitter(100, time.Hour)
 	kvStarted := make(chan struct{})
 	releaseKV := make(chan struct{})
-	metricsDone := make(chan struct{})
+	otherDone := make(chan struct{})
+	const typeOther = "other"
 	claim := &claim{
 		partitionQueueCapacity: 10,
 		prepare: func(value []byte) preparedEvent {
@@ -162,8 +164,8 @@ func TestClaimRunsDifferentTypesConcurrentlyAndMarksInOrder(t *testing.T) {
 					return events.Result{Disposition: events.Ack}
 				}}
 			default:
-				return preparedEvent{typeName: events.TypeMetrics, handle: func() events.Result {
-					close(metricsDone)
+				return preparedEvent{typeName: typeOther, handle: func() events.Result {
+					close(otherDone)
 					return events.Result{Disposition: events.Ack}
 				}}
 			}
@@ -173,11 +175,11 @@ func TestClaimRunsDifferentTypesConcurrentlyAndMarksInOrder(t *testing.T) {
 
 	claim.enqueue([]byte(events.TypeKV), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 1}, session)
 	<-kvStarted
-	claim.enqueue([]byte(events.TypeMetrics), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 2}, session)
+	claim.enqueue([]byte(typeOther), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 2}, session)
 	select {
-	case <-metricsDone:
+	case <-otherDone:
 	case <-time.After(time.Second):
-		t.Fatal("metrics event did not run while KV event was blocked")
+		t.Fatal("other-type event did not run while KV event was blocked")
 	}
 	if marks, _ := session.counts(); marks != 0 {
 		t.Fatalf("marked past unfinished offset: marks=%d", marks)
@@ -300,14 +302,25 @@ func TestClaimBackpressureStopsWithSession(t *testing.T) {
 	}
 }
 
+func mustEncode(t *testing.T, msg events.KafkaKVEventMessage) []byte {
+	t.Helper()
+	value, err := msgpack.Marshal(msg)
+	if err != nil {
+		t.Fatalf("encode transport envelope: %v", err)
+	}
+	return value
+}
+
 func TestDispatchDropsInvalidEvents(t *testing.T) {
 	consumer := &Consumer{}
-	for _, value := range [][]byte{
-		[]byte("{"),
-		[]byte(`{"type":"unknown"}`),
+	// Layer A 失败：不是 msgpack；缺 instance_name；payload 为空。
+	for name, value := range map[string][]byte{
+		"not-msgpack":   {0xc1},
+		"missing-name":  mustEncode(t, events.KafkaKVEventMessage{Payload: []byte("batch")}),
+		"empty-payload": mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1"}),
 	} {
 		if result := consumer.Dispatch(value); result.Disposition != events.Drop || result.Err == nil {
-			t.Fatalf("Dispatch(%q) = %+v", value, result)
+			t.Fatalf("Dispatch(%s) = %+v", name, result)
 		}
 	}
 }

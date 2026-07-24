@@ -1,15 +1,38 @@
 package events
 
-import "testing"
+import (
+	"testing"
 
-func TestEnvelopeValidate(t *testing.T) {
-	if err := (Envelope{Type: TypeKV, KV: &KVEvent{Model: "model", InstanceID: "engine"}}).Validate(); err != nil {
-		t.Fatalf("valid KV event rejected: %v", err)
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+func TestMessageValidate(t *testing.T) {
+	if err := (KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}).Validate(); err != nil {
+		t.Fatalf("valid transport envelope rejected: %v", err)
 	}
-	if err := (Envelope{Type: TypeMetrics, Metrics: &MetricsEvent{InstanceID: "engine"}}).Validate(); err != nil {
-		t.Fatalf("valid metrics event rejected: %v", err)
+	if err := (KafkaKVEventMessage{Payload: []byte("batch")}).Validate(); err == nil {
+		t.Fatal("transport envelope without instance_name accepted")
 	}
-	if err := (Envelope{Type: TypeKV}).Validate(); err == nil {
-		t.Fatal("invalid KV event accepted")
+	if err := (KafkaKVEventMessage{InstanceName: "engine-1"}).Validate(); err == nil {
+		t.Fatal("transport envelope with empty payload accepted")
+	}
+}
+
+func TestDecodeMessageRoundTrip(t *testing.T) {
+	want := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv"), Sequence: 42, Payload: []byte("raw-batch")}
+	encoded, err := msgpack.Marshal(want)
+	if err != nil {
+		t.Fatalf("encode transport envelope: %v", err)
+	}
+	got, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatalf("decode transport envelope: %v", err)
+	}
+	if got.InstanceName != want.InstanceName || got.Sequence != want.Sequence ||
+		string(got.Topic) != string(want.Topic) || string(got.Payload) != string(want.Payload) {
+		t.Fatalf("round trip mismatch: got %+v want %+v", got, want)
+	}
+	if _, err := DecodeMessage([]byte("\xc1")); err == nil {
+		t.Fatal("invalid msgpack accepted")
 	}
 }

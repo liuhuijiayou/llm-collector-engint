@@ -4,7 +4,6 @@ package consumer
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -72,23 +71,17 @@ type preparedEvent struct {
 }
 
 func (c *Consumer) prepare(value []byte) preparedEvent {
-	var event events.Envelope
-	if err := json.Unmarshal(value, &event); err != nil {
+	// Layer A：解码 msgpack 传输信封并校验传输层不变量。
+	msg, err := events.DecodeMessage(value)
+	if err != nil {
 		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
 	}
-	if err := event.Validate(); err != nil {
+	if err := msg.Validate(); err != nil {
 		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
 	}
-	switch event.Type {
-	case events.TypeKV:
-		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.kv.Handle(*event.KV) }}
-	case events.TypeMetrics:
-		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.metrics.Handle(*event.Metrics) }}
-	default:
-		return preparedEvent{handle: func() events.Result {
-			return events.Result{Disposition: events.Drop, Err: fmt.Errorf("unknown event type %q", event.Type)}
-		}}
-	}
+	// 传输层只有 KV 一种，统一路由到 kv handler。
+	// Layer B（解 Payload 里的 KVEventBatch）和 metrics 事件在后续实现。
+	return preparedEvent{typeName: events.TypeKV, handle: func() events.Result { return c.kv.Handle(msg) }}
 }
 
 type claim struct {
