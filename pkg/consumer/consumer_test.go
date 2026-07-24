@@ -312,6 +312,31 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 	}
 }
 
+func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
+	leader := false
+	var got []bool
+	consumer := &Consumer{
+		isLeader: func() bool { return leader },
+		handleKV: func(_ events.KVEvent, isLeader bool) events.Result {
+			got = append(got, isLeader)
+			return events.Result{Disposition: events.Ack}
+		},
+		handleMetrics: func(_ events.MetricsEvent, isLeader bool) events.Result {
+			got = append(got, isLeader)
+			return events.Result{Disposition: events.Ack}
+		},
+	}
+	kv := consumer.prepare([]byte(`{"type":"kv","kv":{"model":"model","instance_id":"engine"}}`))
+	metrics := consumer.prepare([]byte(`{"type":"metrics","metrics":{"instance_id":"engine"}}`))
+	leader = true
+	kv.handle()
+	leader = false
+	metrics.handle()
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("handler leader states = %v", got)
+	}
+}
+
 type stoppedConsumer struct{}
 
 func (stoppedConsumer) Start()                                             {}

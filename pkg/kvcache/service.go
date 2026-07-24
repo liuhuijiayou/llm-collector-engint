@@ -16,6 +16,6 @@ func New(redis *redis.Client, discovery *discovery.Discovery) *Service {
 	return &Service{redis: redis, discovery: discovery}
 }
 
-func (svc *Service) Handle(events.KVEvent) events.Result {
+func (svc *Service) Handle(event events.KVEvent, isLeader bool) events.Result {
 	return events.Result{Disposition: events.Ack}
 }

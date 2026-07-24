@@ -23,7 +23,7 @@ Thumbs.db
 
 # Go
 vendor/
-lucario
+/lucario
 
 # Local configuration
 .env

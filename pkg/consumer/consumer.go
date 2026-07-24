@@ -18,19 +18,23 @@ import (
 )
 
 type Consumer struct {
-	consumer  fwkafka.KsKafkaConsumer
-	kv        *kvcache.Service
-	metrics   *metrics.Service
-	claim     *claim
-	committer *committer
-	closing   atomic.Bool
+	consumer      fwkafka.KsKafkaConsumer
+	handleKV      func(events.KVEvent, bool) events.Result
+	handleMetrics func(events.MetricsEvent, bool) events.Result
+	isLeader      func() bool
+	claim         *claim
+	committer     *committer
+	closing       atomic.Bool
 }
 
-func New(topic, group, bizdef string, commitBatchSize int, commitInterval time.Duration, partitionQueueCapacity int, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
+func New(topic, group, bizdef string, commitBatchSize int, commitInterval time.Duration, partitionQueueCapacity int, isLeader func() bool, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
 	if commitBatchSize <= 0 || commitInterval <= 0 || partitionQueueCapacity <= 0 {
 		return nil, fmt.Errorf("kafka commit batch size, interval, and partition queue capacity must be positive")
 	}
-	c := &Consumer{kv: kv, metrics: metrics, committer: newCommitter(commitBatchSize, commitInterval)}
+	if isLeader == nil {
+		return nil, fmt.Errorf("isLeader is required")
+	}
+	c := &Consumer{handleKV: kv.Handle, handleMetrics: metrics.Handle, isLeader: isLeader, committer: newCommitter(commitBatchSize, commitInterval)}
 	c.claim = &claim{prepare: c.prepare, committer: c.committer, partitionQueueCapacity: partitionQueueCapacity}
 	consumer, err := fwkafka.NewKsKafkaConsumerWithParameter(fwkafka.ConsumerParameter{
 		BizDif: bizdef, Name: "lucario", Topic: topic, GroupID: group,
@@ -81,9 +85,9 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	}
 	switch event.Type {
 	case events.TypeKV:
-		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.kv.Handle(*event.KV) }}
+		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.handleKV(*event.KV, c.isLeader()) }}
 	case events.TypeMetrics:
-		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.metrics.Handle(*event.Metrics) }}
+		return preparedEvent{typeName: event.Type, handle: func() events.Result { return c.handleMetrics(*event.Metrics, c.isLeader()) }}
 	default:
 		return preparedEvent{handle: func() events.Result {
 			return events.Result{Disposition: events.Drop, Err: fmt.Errorf("unknown event type %q", event.Type)}

@@ -3,12 +3,12 @@
 ## 当前数据流
 
 ```text
-Kubernetes Pods ─→ Discovery ─→ leader 内存实例列表
+Kubernetes Pods ─→ Discovery ─→ 每个实例的内存实例列表
 
-KV Event ────────→ Kafka Consumer ─→ KV Cache 占位 handler ─→ Ack
-Metrics Event ───→ Kafka Consumer ─→ Metrics 占位 handler ──→ Ack
+KV Event ────────→ 每实例 Kafka Consumer ─→ KV Cache 占位 handler ─→ Ack
+Metrics Event ───→ 每实例 Kafka Consumer ─→ Metrics 占位 handler ──→ Ack
 
-Redis ───────────→ Ping + leader lease
+Redis ───────────→ leader lease
 HTTP ────────────→ /healthz + 内嵌前端
 ```
 
@@ -20,15 +20,17 @@ KV Cache 和 Metrics service 当前不写 Redis，也不维护本地 KV 索引�
 | --- | --- |
 | `pkg/config` | 从 Kconf 解析运行配置，从环境变量读取 HTTP/gRPC 端口 |
 | `pkg/redis` | 创建和关闭 Kedis 客户端 |
-| `pkg/leader` | 使用 Redis key `lucario:leader` 获取、续租和释放单 leader lease |
-| `pkg/discovery` | 监听多个 Kubernetes 集群中的推理 Pod，维护 leader 本地实例列表 |
-| `pkg/consumer` | 校验、分类和并发处理 Kafka 事件，按 partition 顺序标记并批量提交 offset |
+| `pkg/leader` | 使用 Redis key `lucario:leader` 维护 Kafka handler 的 leader 状态 |
+| `pkg/discovery` | 每个实例监听多个 Kubernetes 集群中的推理 Pod，维护本地实例列表 |
+| `pkg/consumer` | 每个实例使用独立 group 校验、分类和并发处理 Kafka 事件，按 partition 顺序标记并批量提交 offset |
 | `pkg/kvcache` | KV 事件占位 service；当前对事件返回 `Ack` |
 | `pkg/metrics` | Metrics 事件占位 service；当前对事件返回 `Ack` |
-| `pkg/api/http` | `/healthz`、leader gate 和内嵌前端 |
-| `pkg/api/grpc` | 注册空的 Lucario gRPC service，并拒绝非 leader 请求 |
+| `pkg/api/http` | `/healthz`、停机 gate 和内嵌前端 |
+| `pkg/api/grpc` | 注册空的 Lucario gRPC service，并在实例退出时拒绝请求 |
 
 ## Kafka 并发与提交
+
+Consumer group 由 `KWS_SERVICE_NAME`、`KWS_SERVICE_PAZ`、`KWS_SERVICE_STAGE` 和 Pod 名最后一段组成并转为小写。每个实例使用不同 group，因此都会收到完整事件流。handler 执行时会收到当前 `isLeader` 状态。
 
 同一 partition 内，相同事件类型顺序处理，KV 与 Metrics 类型可以并行处理。只有从 partition 队首开始连续完成的事件才会标记 offset，因此后完成的事件不会越过仍在 Retry 的前序事件提交。
 
@@ -40,7 +42,7 @@ KV Cache 和 Metrics service 当前不写 Redis，也不维护本地 KV 索引�
 
 1. 创建文件日志并加载 Kconf。
 2. 启动 HTTP listener；此时 ready 和 active 均为 false。
-3. 等待 Redis Ping 成功，然后让候选副本 ready 并竞争 lease。
-4. leader 初始化 Kubernetes discovery、领域 service、Kafka consumer 和 KESS gRPC server，再设置 active。
-5. 失租时立即清除 active/ready，取消 leader context，并等待 leader 组件停止。
-6. 收到 SIGINT/SIGTERM 或 HTTP server 失败时，先清除 active/ready、取消 context，等待 elector 和 leader 清理完成，再关闭 HTTP 与 Redis。
+3. 每个实例初始化 Kubernetes discovery 和领域 service，发起 Kafka consumer 与 KESS gRPC server 启动，然后设置 active 和 ready；任一常驻组件启动失败会触发退出。
+4. 实例独立竞争 Redis lease；elector 发布保守的本地 lease deadline，handler 仅在当前时间早于该 deadline 时收到 `isLeader=true`。
+5. 失租时只把 `isLeader` 设为 false，其他组件和健康状态保持不变，然后继续竞选。
+6. 收到 SIGINT/SIGTERM 或 HTTP、Kafka、KESS 失败时，立即清除 ready/active/leader 并停止 Kafka；先给 KESS 最多 10 秒收尾，再等待 consumer 和 elector 关闭并释放 lease，最后给 HTTP 最多 10 秒收尾。

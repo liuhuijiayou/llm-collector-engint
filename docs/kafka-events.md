@@ -1,6 +1,8 @@
 # Kafka 事件契约
 
-Lucario 消费一个统一 Topic。每条消息为 JSON，顶层 `type` 决定处理模块。
+Lucario 的每个实例都消费同一个 Topic。Consumer group 为 `${KWS_SERVICE_NAME}-${KWS_SERVICE_PAZ}-${KWS_SERVICE_STAGE}-${podSuffix}` 的全小写形式，因此不同实例各自收到完整事件流。每条消息为 JSON，顶层 `type` 决定处理模块。
+
+KV 与 Metrics handler 在实际执行时接收当前 `isLeader` 状态；排队期间发生切主时使用执行瞬间的状态。
 
 ## KV Cache 事件
 

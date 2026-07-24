@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -16,7 +17,6 @@ type Runtime struct {
 	Bizdef                      string            `json:"bizdef"`
 	KESSServiceName             string            `json:"kess_service_name"`
 	KafkaTopic                  string            `json:"kafka_topic"`
-	KafkaGroup                  string            `json:"kafka_group"`
 	KafkaCommitBatchSize        int               `json:"kafka_commit_batch_size"`
 	KafkaCommitIntervalSeconds  int               `json:"kafka_commit_interval_seconds"`
 	KafkaPartitionQueueCapacity int               `json:"kafka_partition_queue_capacity"`
@@ -65,10 +65,15 @@ func Load() (Runtime, error) {
 
 func Parse(raw string) (Runtime, error) {
 	var cfg Runtime
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
 		return Runtime{}, fmt.Errorf("decode Kconf JSON: %w", err)
 	}
-	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.KafkaGroup == "" || cfg.RedisResource == "" {
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return Runtime{}, fmt.Errorf("decode Kconf JSON: trailing data")
+	}
+	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.RedisResource == "" {
 		return Runtime{}, fmt.Errorf("Kconf JSON has required empty fields")
 	}
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {

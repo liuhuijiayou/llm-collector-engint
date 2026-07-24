@@ -35,7 +35,7 @@ func (s *Server) SetActive(active bool) { s.active.Store(active) }
 
 func (s *Server) UnaryInterceptor(ctx context.Context, req interface{}, info *grpcgo.UnaryServerInfo, handler grpcgo.UnaryHandler) (interface{}, error) {
 	if !s.active.Load() {
-		return nil, status.Error(codes.Unavailable, "lucario is not leader")
+		return nil, status.Error(codes.Unavailable, "lucario is unavailable")
 	}
 	return handler(ctx, req)
 }
