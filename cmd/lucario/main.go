@@ -131,7 +131,7 @@ func run() error {
 		leaderDeadline.Store(nil)
 		leaderStateMu.Unlock()
 	}
-	kafkaConsumer, err := consumer.New(cfg.KafkaTopic, group, cfg.Bizdef, cfg.KafkaCommitBatchSize, cfg.KafkaCommitInterval(), cfg.KafkaPartitionQueueCapacity, func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
+	kafkaConsumer, err := consumer.New(cfg.KafkaTopic, group, cfg.Bizdef, cfg.KafkaPartitionQueueCapacity, func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
 	if err != nil {
 		return fmt.Errorf("create Kafka consumer: %w", err)
 	}

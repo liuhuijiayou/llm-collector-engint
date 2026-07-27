@@ -8,19 +8,6 @@ const (
 	TypeMetrics = "metrics"
 )
 
-type Disposition uint8
-
-const (
-	Ack Disposition = iota
-	Retry
-	Drop
-)
-
-type Result struct {
-	Disposition Disposition
-	Err         error
-}
-
 type Envelope struct {
 	Type    string        `json:"type"`
 	KV      *KVEvent      `json:"kv,omitempty"`

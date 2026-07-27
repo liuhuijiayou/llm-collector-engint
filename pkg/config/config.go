@@ -17,8 +17,6 @@ type Runtime struct {
 	Bizdef                      string            `json:"bizdef"`
 	KESSServiceName             string            `json:"kess_service_name"`
 	KafkaTopic                  string            `json:"kafka_topic"`
-	KafkaCommitBatchSize        int               `json:"kafka_commit_batch_size"`
-	KafkaCommitIntervalSeconds  int               `json:"kafka_commit_interval_seconds"`
 	KafkaPartitionQueueCapacity int               `json:"kafka_partition_queue_capacity"`
 	RedisResource               string            `json:"redis_resource"`
 	LeaderLeaseSeconds          int               `json:"leader_lease_seconds"`
@@ -79,14 +77,8 @@ func Parse(raw string) (Runtime, error) {
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {
 		return Runtime{}, fmt.Errorf("leader_lease_seconds must be greater than leader_renew_seconds, both positive")
 	}
-	if cfg.KafkaCommitBatchSize < 0 || cfg.KafkaCommitIntervalSeconds < 0 || cfg.KafkaPartitionQueueCapacity < 0 {
-		return Runtime{}, fmt.Errorf("kafka commit batch size, interval, and partition queue capacity must not be negative")
-	}
-	if cfg.KafkaCommitBatchSize == 0 {
-		cfg.KafkaCommitBatchSize = 1000
-	}
-	if cfg.KafkaCommitIntervalSeconds == 0 {
-		cfg.KafkaCommitIntervalSeconds = 3
+	if cfg.KafkaPartitionQueueCapacity < 0 {
+		return Runtime{}, fmt.Errorf("kafka partition queue capacity must not be negative")
 	}
 	if cfg.KafkaPartitionQueueCapacity == 0 {
 		cfg.KafkaPartitionQueueCapacity = 1000
@@ -96,9 +88,6 @@ func Parse(raw string) (Runtime, error) {
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
 func (c Runtime) Renew() time.Duration { return time.Duration(c.LeaderRenewSeconds) * time.Second }
-func (c Runtime) KafkaCommitInterval() time.Duration {
-	return time.Duration(c.KafkaCommitIntervalSeconds) * time.Second
-}
 
 func envPort(name string) (int, error) {
 	value := strings.TrimSpace(os.Getenv(name))
