@@ -4,7 +4,7 @@ import "testing"
 
 func TestParse(t *testing.T) {
 	cfg, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","redis_resource":"redis","leader_lease_seconds":15,"leader_renew_seconds":5,"k8s_map":{"cluster-a":"<KUBECONFIG_YAML>"},"excluded_dc":"SH","discovery_k8s":{"port_env_key":"AUTO_PORT4"}}`)
-	if err != nil || cfg.LeaderLeaseSeconds != 15 || cfg.LeaderRenewSeconds != 5 || cfg.KafkaPartitionQueueCapacity != 1000 || cfg.K8SMap["cluster-a"] != "<KUBECONFIG_YAML>" || cfg.ExcludedDC != "SH" || cfg.DiscoveryPortEnvKey() != "AUTO_PORT4" {
+	if err != nil || cfg.LeaderLeaseSeconds != 15 || cfg.LeaderRenewSeconds != 5 || cfg.K8SMap["cluster-a"] != "<KUBECONFIG_YAML>" || cfg.ExcludedDC != "SH" || cfg.DiscoveryPortEnvKey() != "AUTO_PORT4" {
 		t.Fatalf("Parse() = %+v, %v", cfg, err)
 	}
 	if (Runtime{}).DiscoveryPortEnvKey() != "AUTO_PORT3" {
@@ -12,14 +12,7 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestParseKafkaConfig(t *testing.T) {
-	cfg, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","kafka_partition_queue_capacity":50,"redis_resource":"redis","leader_lease_seconds":15,"leader_renew_seconds":5}`)
-	if err != nil || cfg.KafkaPartitionQueueCapacity != 50 {
-		t.Fatalf("Parse() = %+v, %v", cfg, err)
-	}
-	if _, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","kafka_partition_queue_capacity":-1,"redis_resource":"redis","leader_lease_seconds":15,"leader_renew_seconds":5}`); err == nil {
-		t.Fatal("negative Kafka partition queue capacity accepted")
-	}
+func TestParseShortLeaderLease(t *testing.T) {
 	if _, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","redis_resource":"redis","leader_lease_seconds":4,"leader_renew_seconds":1}`); err != nil {
 		t.Fatalf("valid short leader lease rejected: %v", err)
 	}

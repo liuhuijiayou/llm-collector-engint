@@ -19,6 +19,4 @@ func New(redis *redis.Client, discovery *discovery.Discovery) *Service {
 // Handle processes an engine metrics event. event carries the instance ID,
 // timestamp, and metric values. isLeader indicates whether this pod currently
 // holds the leader lease.
-func (svc *Service) Handle(event events.MetricsEvent, isLeader bool) error {
-	return nil
-}
+func (svc *Service) Handle(event events.MetricsEvent, isLeader bool) {}

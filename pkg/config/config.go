@@ -14,18 +14,17 @@ import (
 )
 
 type Runtime struct {
-	Bizdef                      string            `json:"bizdef"`
-	KESSServiceName             string            `json:"kess_service_name"`
-	KafkaTopic                  string            `json:"kafka_topic"`
-	KafkaPartitionQueueCapacity int               `json:"kafka_partition_queue_capacity"`
-	RedisResource               string            `json:"redis_resource"`
-	LeaderLeaseSeconds          int               `json:"leader_lease_seconds"`
-	LeaderRenewSeconds          int               `json:"leader_renew_seconds"`
-	K8SMap                      map[string]string `json:"k8s_map"`
-	ExcludedDC                  string            `json:"excluded_dc"`
-	DiscoveryK8S                *DiscoveryK8S     `json:"discovery_k8s"`
-	HTTPPort                    int               `json:"-"`
-	GRPCPort                    int               `json:"-"`
+	Bizdef             string            `json:"bizdef"`
+	KESSServiceName    string            `json:"kess_service_name"`
+	KafkaTopic         string            `json:"kafka_topic"`
+	RedisResource      string            `json:"redis_resource"`
+	LeaderLeaseSeconds int               `json:"leader_lease_seconds"`
+	LeaderRenewSeconds int               `json:"leader_renew_seconds"`
+	K8SMap             map[string]string `json:"k8s_map"`
+	ExcludedDC         string            `json:"excluded_dc"`
+	DiscoveryK8S       *DiscoveryK8S     `json:"discovery_k8s"`
+	HTTPPort           int               `json:"-"`
+	GRPCPort           int               `json:"-"`
 }
 
 type DiscoveryK8S struct {
@@ -76,12 +75,6 @@ func Parse(raw string) (Runtime, error) {
 	}
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {
 		return Runtime{}, fmt.Errorf("leader_lease_seconds must be greater than leader_renew_seconds, both positive")
-	}
-	if cfg.KafkaPartitionQueueCapacity < 0 {
-		return Runtime{}, fmt.Errorf("kafka partition queue capacity must not be negative")
-	}
-	if cfg.KafkaPartitionQueueCapacity == 0 {
-		cfg.KafkaPartitionQueueCapacity = 1000
 	}
 	return cfg, nil
 }

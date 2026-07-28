@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -11,8 +12,44 @@ import (
 
 func TestHTTPServerTimeouts(t *testing.T) {
 	server := newHTTPServer(http.NotFoundHandler())
-	if server.ReadHeaderTimeout != 5*time.Second || server.IdleTimeout != time.Minute || shutdownTimeout != 10*time.Second {
+	if server.ReadHeaderTimeout != 5*time.Second || server.IdleTimeout != time.Minute || shutdownTimeout != 10*time.Second || startupTimeout != time.Minute {
 		t.Fatalf("HTTP timeouts = %s, %s", server.ReadHeaderTimeout, server.IdleTimeout)
+	}
+}
+
+func TestWaitForServing(t *testing.T) {
+	if kessDone, err := waitForServing(context.Background(), func() bool { return false }, make(chan error), make(chan error), make(chan error)); err != nil || kessDone {
+		t.Fatalf("registered KESS serving = %v, %v", kessDone, err)
+	}
+
+	httpDone := make(chan error, 1)
+	httpDone <- errors.New("failed")
+	if _, err := waitForServing(context.Background(), func() bool { return true }, httpDone, make(chan error), make(chan error)); err == nil {
+		t.Fatal("HTTP startup failure was ignored")
+	}
+
+	consumerDone := make(chan error, 1)
+	consumerDone <- errors.New("failed")
+	if _, err := waitForServing(context.Background(), func() bool { return true }, make(chan error), consumerDone, make(chan error)); err == nil {
+		t.Fatal("Kafka startup failure was ignored")
+	}
+
+	kessDone := make(chan error, 1)
+	kessDone <- errors.New("failed")
+	if done, err := waitForServing(context.Background(), func() bool { return true }, make(chan error), make(chan error), kessDone); err == nil || !done {
+		t.Fatalf("KESS startup failure = %v, %v", done, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := waitForServing(ctx, func() bool { return true }, make(chan error), make(chan error), make(chan error)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup timeout = %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := waitForServing(canceled, func() bool { return true }, make(chan error), make(chan error), make(chan error)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("startup cancellation = %v", err)
 	}
 }
 
@@ -30,7 +67,7 @@ func TestShutdownKESSFinalUnregisterWinsStartupRace(t *testing.T) {
 		unregisters.Add(1)
 		online.Store(false)
 		return nil
-	}, func() { close(stopped) })
+	}, func() { close(stopped) }, func() {})
 	if online.Load() {
 		t.Fatal("KESS remained online after shutdown")
 	}
@@ -44,12 +81,13 @@ func TestShutdownKESSTimesOut(t *testing.T) {
 	defer cancel()
 	block := make(chan struct{})
 	defer close(block)
+	var forced atomic.Bool
 	shutdownKESS(ctx, make(chan error), false, func() error {
 		<-block
 		return nil
-	}, func() {})
-	if ctx.Err() == nil {
-		t.Fatal("KESS shutdown returned before timeout")
+	}, func() {}, func() { forced.Store(true) })
+	if ctx.Err() == nil || !forced.Load() {
+		t.Fatal("KESS shutdown did not force stop at timeout")
 	}
 }
 

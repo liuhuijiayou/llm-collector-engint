@@ -8,7 +8,7 @@
 | --- | --- |
 | `lucario:leader` | 使用 `SET NX` 获取 lease，Lua 脚本续租和释放 lease；本地使用从 Redis 请求开始时间计算的保守 deadline |
 
-`pkg/kvcache` 和 `pkg/metrics` 持有 Redis client，但 handler 当前直接返回 `Ack`，没有读写任何领域 key。
+`pkg/kvcache` 和 `pkg/metrics` 持有 Redis client，但 handler 当前不执行操作，没有读写任何领域 key。
 
 ## 实例本地状态
 

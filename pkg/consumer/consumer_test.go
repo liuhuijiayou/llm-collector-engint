@@ -10,162 +10,31 @@ import (
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 )
 
-type fakeSession struct {
-	ctx context.Context
-}
-
-func (s *fakeSession) Context() context.Context { return s.ctx }
-
-func TestClaimDisposition(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	session := &fakeSession{ctx: ctx}
-	c := &claim{}
-
-	drop := preparedEvent{dropErr: errors.New("bad event")}
-	if !c.process([]byte("bad"), fwkafka.MessageContext{Offset: 1}, session, drop) {
-		t.Fatal("drop should return true")
-	}
-
-	cancel()
-	retry := preparedEvent{handle: func() error { return errors.New("temporary") }}
-	if c.process(nil, fwkafka.MessageContext{Offset: 2}, session, retry) {
-		t.Fatal("retry with cancelled session should return false")
-	}
-}
-
-func TestClaimRunsDifferentTypesConcurrently(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	session := &fakeSession{ctx: ctx}
-	kvStarted := make(chan struct{})
-	releaseKV := make(chan struct{})
-	metricsDone := make(chan struct{})
-	c := &claim{
-		partitionQueueCapacity: 10,
-		prepare: func(value []byte) preparedEvent {
-			switch string(value) {
-			case events.TypeKV:
-				return preparedEvent{typeName: events.TypeKV, handle: func() error {
-					close(kvStarted)
-					<-releaseKV
-					return nil
-				}}
-			default:
-				return preparedEvent{typeName: events.TypeMetrics, handle: func() error {
-					close(metricsDone)
-					return nil
-				}}
-			}
-		},
-	}
-
-	c.enqueue([]byte(events.TypeKV), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 1}, session)
-	<-kvStarted
-	c.enqueue([]byte(events.TypeMetrics), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 2}, session)
-	select {
-	case <-metricsDone:
-	case <-time.After(time.Second):
-		t.Fatal("metrics event did not run while KV event was blocked")
-	}
-	close(releaseKV)
-	c.wait()
-}
-
-func TestClaimRunsSameTypeInPartitionOrder(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	session := &fakeSession{ctx: ctx}
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	secondStarted := make(chan struct{})
-	c := &claim{
-		partitionQueueCapacity: 10,
-		prepare: func(value []byte) preparedEvent {
-			return preparedEvent{typeName: events.TypeKV, handle: func() error {
-				if string(value) == "first" {
-					close(firstStarted)
-					<-releaseFirst
-				} else {
-					close(secondStarted)
-				}
-				return nil
-			}}
-		},
-	}
-
-	c.enqueue([]byte("first"), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 1}, session)
-	<-firstStarted
-	c.enqueue([]byte("second"), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 2}, session)
-	select {
-	case <-secondStarted:
-		t.Fatal("second event started before first completed")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(releaseFirst)
-	select {
-	case <-secondStarted:
-	case <-time.After(time.Second):
-		t.Fatal("second event did not start after first completed")
-	}
-	c.wait()
-}
-
-func TestClaimAppliesPartitionBackpressure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	session := &fakeSession{ctx: ctx}
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	c := &claim{
-		partitionQueueCapacity: 1,
-		prepare: func(value []byte) preparedEvent {
-			return preparedEvent{typeName: events.TypeKV, handle: func() error {
-				if string(value) == "first" {
-					close(firstStarted)
-					<-releaseFirst
-				}
-				return nil
-			}}
-		},
-	}
-
-	c.enqueue([]byte("first"), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 1}, session)
-	<-firstStarted
-	secondEnqueued := make(chan struct{})
-	go func() {
-		c.enqueue([]byte("second"), fwkafka.MessageContext{Topic: "events", Partition: 1, Offset: 2}, session)
-		close(secondEnqueued)
-	}()
-	select {
-	case <-secondEnqueued:
-		t.Fatal("second event bypassed partition queue capacity")
-	case <-time.After(20 * time.Millisecond):
-	}
-	close(releaseFirst)
-	select {
-	case <-secondEnqueued:
-	case <-time.After(time.Second):
-		t.Fatal("second event remained blocked after capacity was released")
-	}
-	c.wait()
-}
-
-func TestClaimBackpressureStopsWithSession(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	session := &fakeSession{ctx: ctx}
-	state := &partitionState{session: session, slots: make(chan struct{}, 1)}
-	state.slots <- struct{}{}
+func TestClaimDispatchesSynchronously(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
 	done := make(chan struct{})
+	c := claim{dispatch: func([]byte) error {
+		close(started)
+		<-release
+		return nil
+	}}
 	go func() {
-		state.enqueue(&queuedEvent{})
+		c.Consume(nil, fwkafka.MessageContext{})
 		close(done)
 	}()
-	cancel()
+	<-started
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("session cancellation did not release backpressure")
+		t.Fatal("Consume returned before dispatch completed")
+	default:
 	}
+	close(release)
+	<-done
+}
+
+func TestClaimDropsHandlerPanic(t *testing.T) {
+	claim{dispatch: func([]byte) error { panic("failed") }}.Consume(nil, fwkafka.MessageContext{})
 }
 
 func TestDispatchDropsInvalidEvents(t *testing.T) {
@@ -185,13 +54,11 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 	var got []bool
 	c := &Consumer{
 		isLeader: func() bool { return leader },
-		handleKV: func(_ events.KVEvent, isLeader bool) error {
+		handleKV: func(_ events.KVEvent, isLeader bool) {
 			got = append(got, isLeader)
-			return nil
 		},
-		handleMetrics: func(_ events.MetricsEvent, isLeader bool) error {
+		handleMetrics: func(_ events.MetricsEvent, isLeader bool) {
 			got = append(got, isLeader)
-			return nil
 		},
 	}
 	kv := c.prepare([]byte(`{"type":"kv","kv":{"model":"model","instance_id":"engine"}}`))
@@ -212,11 +79,11 @@ func (stoppedConsumer) AddConsumeErrorHandler(fwkafka.ConsumeErrorHandler) {}
 func (stoppedConsumer) Close() error                                       { return nil }
 
 func TestConsumerReportsUnexpectedStop(t *testing.T) {
-	c := &Consumer{consumer: stoppedConsumer{}}
+	c := testConsumer(stoppedConsumer{})
 	if err := c.Start(); err == nil {
 		t.Fatal("unexpected consumer stop was not reported")
 	}
-	if err := c.Close(); err != nil {
+	if err := c.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -239,14 +106,41 @@ func (c *blockingConsumer) Close() error {
 
 func TestConsumerAcceptsExpectedStop(t *testing.T) {
 	inner := &blockingConsumer{started: make(chan struct{}), stop: make(chan struct{})}
-	c := &Consumer{consumer: inner}
+	c := testConsumer(inner)
 	result := make(chan error, 1)
 	go func() { result <- c.Start() }()
 	<-inner.started
-	if err := c.Close(); err != nil {
+	if err := c.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-result; err != nil {
 		t.Fatalf("expected stop returned error: %v", err)
 	}
+}
+
+type blockingCloseConsumer struct {
+	release chan struct{}
+}
+
+func (blockingCloseConsumer) Start()                                             {}
+func (blockingCloseConsumer) AddConsumeErrorHandler(fwkafka.ConsumeErrorHandler) {}
+func (c blockingCloseConsumer) Close() error {
+	<-c.release
+	return nil
+}
+
+func TestConsumerCloseHonorsContext(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	c := testConsumer(blockingCloseConsumer{release: release})
+	_ = c.Start()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close error = %v", err)
+	}
+}
+
+func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
+	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{})}
 }

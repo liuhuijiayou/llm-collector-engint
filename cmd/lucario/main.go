@@ -36,7 +36,11 @@ var (
 	date    = "unknown"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout     = 10 * time.Second
+	startupTimeout      = time.Minute
+	startupPollInterval = 10 * time.Millisecond
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -59,37 +63,129 @@ func run() error {
 	}
 	defer logFile.Close()
 	slog.SetDefault(logger)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	startupCtx, stopStartup := context.WithTimeout(ctx, startupTimeout)
+
+	var (
+		redisClient       *redis.Client
+		grpcAPI           *apigrpc.Server
+		httpAPI           *apihttp.Server
+		httpServer        *http.Server
+		instanceDiscovery *discovery.Discovery
+		kafkaConsumer     *consumer.Consumer
+		rpcServer         *kess.RPCServer
+		kessErr           chan error
+		electorErr        chan error
+		kessDone          bool
+		electorStarted    bool
+		electorDone       bool
+		leaderDeadline    atomic.Pointer[time.Time]
+		leaderStateMu     sync.Mutex
+		stopping          bool
+	)
+	defer func() {
+		stopStartup()
+		if httpAPI != nil {
+			httpAPI.SetReady(false)
+			httpAPI.SetActive(false)
+		}
+		leaderStateMu.Lock()
+		stopping = true
+		leaderDeadline.Store(nil)
+		leaderStateMu.Unlock()
+		if grpcAPI != nil {
+			grpcAPI.SetActive(false)
+		}
+		cancel()
+
+		shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer stopShutdown()
+		var wg sync.WaitGroup
+		start := func(close func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				close()
+			}()
+		}
+		if httpServer != nil {
+			start(func() {
+				if err := httpServer.Shutdown(shutdownCtx); err != nil {
+					_ = httpServer.Close()
+				}
+			})
+		}
+		if kafkaConsumer != nil {
+			start(func() {
+				if err := kafkaConsumer.Close(shutdownCtx); err != nil {
+					slog.Error("close Kafka consumer", "error", err)
+				}
+			})
+		}
+		if rpcServer != nil && kessErr != nil {
+			start(func() {
+				shutdownKESS(shutdownCtx, kessErr, kessDone, rpcServer.Unregister, rpcServer.GetGRPCServer().GracefulStop, rpcServer.GetGRPCServer().Stop)
+			})
+		}
+		if instanceDiscovery != nil {
+			start(instanceDiscovery.Close)
+		}
+		if electorStarted && !electorDone {
+			start(func() {
+				select {
+				case err := <-electorErr:
+					if err != nil {
+						slog.Error("stop leader elector", "error", err)
+					}
+				case <-shutdownCtx.Done():
+				}
+			})
+		}
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			if redisClient != nil {
+				if err := redisClient.Close(); err != nil {
+					slog.Error("close Redis client", "error", err)
+				}
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-shutdownCtx.Done():
+			slog.Error("shutdown timed out", "error", shutdownCtx.Err())
+		}
+	}()
+
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
+	if err := startupCtx.Err(); err != nil {
+		return fmt.Errorf("service startup: %w", err)
+	}
 
-	redisClient, err := redis.New(cfg.RedisResource)
+	redisClient, err = redis.New(cfg.RedisResource)
 	if err != nil {
 		return fmt.Errorf("create redis client: %w", err)
 	}
-	defer redisClient.Close()
+	if err := startupCtx.Err(); err != nil {
+		return fmt.Errorf("service startup: %w", err)
+	}
 
-	grpcAPI := apigrpc.NewServer()
-	httpAPI := apihttp.NewServer()
+	grpcAPI = apigrpc.NewServer()
+	httpAPI = apihttp.NewServer()
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.HTTPPort))
 	if err != nil {
 		return fmt.Errorf("listen HTTP: %w", err)
 	}
-	httpServer := newHTTPServer(httpAPI.Handler())
+	httpServer = newHTTPServer(httpAPI.Handler())
 	httpErr := make(chan error, 1)
 	go func() {
-		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			httpErr <- err
-		}
-	}()
-	defer func() {
-		httpAPI.SetReady(false)
-		shutdownCtx, shutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer shutdown()
-		_ = httpServer.Shutdown(shutdownCtx)
+		httpErr <- httpServer.Serve(listener)
 	}()
 
 	group, err := consumerGroup(
@@ -105,19 +201,15 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create leader elector: %w", err)
 	}
-	instanceDiscovery, err := discovery.New(ctx, cfg.K8SMap, cfg.ExcludedDC, cfg.DiscoveryPortEnvKey())
+	instanceDiscovery, err = discovery.New(ctx, startupCtx, cfg.K8SMap, cfg.ExcludedDC, cfg.DiscoveryPortEnvKey())
 	if err != nil {
 		return fmt.Errorf("create Kubernetes discovery: %w", err)
 	}
-	defer instanceDiscovery.Close()
 
 	kvService := kvcache.New(redisClient, instanceDiscovery)
 	metricsService := metrics.New(redisClient, instanceDiscovery)
 	grpcAPI.SetServices(kvService, metricsService)
 	httpAPI.SetServices(kvService, metricsService)
-	var leaderDeadline atomic.Pointer[time.Time]
-	var leaderStateMu sync.Mutex
-	stopping := false
 	setLeaderDeadline := func(deadline time.Time) {
 		leaderStateMu.Lock()
 		defer leaderStateMu.Unlock()
@@ -131,11 +223,14 @@ func run() error {
 		leaderDeadline.Store(nil)
 		leaderStateMu.Unlock()
 	}
-	kafkaConsumer, err := consumer.New(cfg.KafkaTopic, group, cfg.Bizdef, cfg.KafkaPartitionQueueCapacity, func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
+	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.Bizdef, func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
 	if err != nil {
 		return fmt.Errorf("create Kafka consumer: %w", err)
 	}
-	rpcServer, err := kess.NewRPCServer(
+	if err := startupCtx.Err(); err != nil {
+		return fmt.Errorf("service startup: %w", err)
+	}
+	rpcServer, err = kess.NewRPCServer(
 		kess.WithServiceName(cfg.KESSServiceName),
 		kess.WithBizdef(cfg.Bizdef),
 		kess.WithPort(cfg.GRPCPort),
@@ -144,84 +239,122 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create KESS gRPC server: %w", err)
 	}
+	if err := startupCtx.Err(); err != nil {
+		return fmt.Errorf("service startup: %w", err)
+	}
 	grpcAPI.Register(rpcServer.GetGRPCServer())
 
 	consumerErr := make(chan error, 1)
 	go func() { consumerErr <- kafkaConsumer.Start() }()
+	<-kafkaConsumer.Started()
 	slog.Info("lucario Kafka consumer starting", "topic", cfg.KafkaTopic, "group", group)
-	kessErr := make(chan error, 1)
+	kessErr = make(chan error, 1)
 	go func() { kessErr <- rpcServer.Start() }()
-	grpcAPI.SetActive(true)
-	httpAPI.SetActive(true)
-	httpAPI.SetReady(true)
 	slog.Info("lucario KESS gRPC server starting", "http_port", cfg.HTTPPort, "grpc_port", cfg.GRPCPort)
 
-	electorErr := make(chan error, 1)
-	go func() {
-		slog.Info("lucario waiting for leader lease", "leader_key", leader.RedisKey)
-		electorErr <- elector.Run(ctx, setLeaderDeadline, clearLeader)
-	}()
-	var runErr error
-	electorDone := false
-	kessDone := false
-	select {
-	case <-ctx.Done():
-	case err := <-httpErr:
-		runErr = fmt.Errorf("HTTP server: %w", err)
-	case err := <-consumerErr:
-		runErr = fmt.Errorf("Kafka consumer: %w", err)
-	case err := <-kessErr:
-		kessDone = true
-		if err == nil {
-			runErr = fmt.Errorf("KESS gRPC server stopped unexpectedly")
-		} else {
-			runErr = fmt.Errorf("KESS gRPC server: %w", err)
-		}
-	case err := <-electorErr:
-		electorDone = true
-		if err != nil {
-			runErr = fmt.Errorf("leader elector: %w", err)
-		}
+	electorErr = make(chan error, 1)
+	kessDone, runErr := waitForServing(startupCtx, rpcServer.IsStopped, httpErr, consumerErr, kessErr)
+	stopStartup()
+	startupCanceled := errors.Is(runErr, context.Canceled) && ctx.Err() != nil
+	if startupCanceled {
+		runErr = nil
 	}
-	httpAPI.SetReady(false)
-	leaderStateMu.Lock()
-	stopping = true
-	leaderDeadline.Store(nil)
-	leaderStateMu.Unlock()
-	grpcAPI.SetActive(false)
-	httpAPI.SetActive(false)
-	cancel()
-	consumerCloseErr := make(chan error, 1)
-	go func() { consumerCloseErr <- kafkaConsumer.Close() }()
-	kessShutdownCtx, cancelKESSShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-	shutdownKESS(kessShutdownCtx, kessErr, kessDone, rpcServer.Unregister, rpcServer.GetGRPCServer().Stop)
-	cancelKESSShutdown()
-	if err := <-consumerCloseErr; err != nil {
-		slog.Error("close Kafka consumer", "error", err)
-	}
-	if !electorDone {
-		if err := <-electorErr; err != nil {
-			if runErr == nil {
-				runErr = fmt.Errorf("leader elector: %w", err)
-			} else {
-				slog.Error("stop leader elector", "error", err)
+	if runErr == nil && !startupCanceled {
+		grpcAPI.SetActive(true)
+		httpAPI.SetActive(true)
+		httpAPI.SetReady(true)
+		go func() {
+			slog.Info("lucario waiting for leader lease", "leader_key", leader.RedisKey)
+			electorErr <- elector.Run(ctx, setLeaderDeadline, clearLeader)
+		}()
+		electorStarted = true
+		select {
+		case <-ctx.Done():
+		case err := <-httpErr:
+			runErr = stoppedError("HTTP server", err)
+		case err := <-consumerErr:
+			runErr = stoppedError("Kafka consumer", err)
+		case err := <-kessErr:
+			kessDone = true
+			runErr = stoppedError("KESS gRPC server", err)
+		case err := <-electorErr:
+			electorDone = true
+			if ctx.Err() == nil {
+				runErr = stoppedError("leader elector", err)
 			}
 		}
 	}
 	return runErr
 }
 
-func shutdownKESS(ctx context.Context, startDone <-chan error, startAlreadyDone bool, unregister func() error, stop func()) {
+func waitForServing(ctx context.Context, kessStopped func() bool, httpDone, consumerDone, kessDone <-chan error) (bool, error) {
+	ticker := time.NewTicker(startupPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-httpDone:
+			return false, stoppedError("HTTP server startup", err)
+		case err := <-consumerDone:
+			return false, stoppedError("Kafka consumer startup", err)
+		case err := <-kessDone:
+			return true, stoppedError("KESS gRPC server startup", err)
+		default:
+		}
+		if !kessStopped() {
+			select {
+			case err := <-httpDone:
+				return false, stoppedError("HTTP server startup", err)
+			case err := <-consumerDone:
+				return false, stoppedError("Kafka consumer startup", err)
+			case err := <-kessDone:
+				return true, stoppedError("KESS gRPC server startup", err)
+			default:
+				return false, nil
+			}
+		}
+		select {
+		case err := <-httpDone:
+			return false, stoppedError("HTTP server startup", err)
+		case err := <-consumerDone:
+			return false, stoppedError("Kafka consumer startup", err)
+		case err := <-kessDone:
+			return true, stoppedError("KESS gRPC server startup", err)
+		case <-ctx.Done():
+			return false, fmt.Errorf("wait for service startup: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func stoppedError(component string, err error) error {
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("%s stopped unexpectedly", component)
+	}
+	return fmt.Errorf("%s: %w", component, err)
+}
+
+func shutdownKESS(ctx context.Context, startDone <-chan error, startAlreadyDone bool, unregister func() error, gracefulStop, forceStop func()) {
 	// The final unregister runs after Start returns so a late startup
 	// registration cannot overwrite the first offline report.
 	firstUnregister := make(chan error, 1)
 	go func() { firstUnregister <- unregister() }()
-	stop()
+	gracefulDone := make(chan struct{})
+	go func() {
+		gracefulStop()
+		close(gracefulDone)
+	}()
+	select {
+	case <-gracefulDone:
+	case <-ctx.Done():
+		forceStop()
+		return
+	}
 
 	if !startAlreadyDone {
 		select {
 		case <-startDone:
 		case <-ctx.Done():
+			forceStop()
 			slog.Error("wait for KESS gRPC server to stop", "error", ctx.Err())
 			return
 		}
