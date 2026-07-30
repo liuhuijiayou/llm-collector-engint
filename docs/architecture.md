@@ -14,6 +14,21 @@ HTTP ────────────→ /healthz + 内嵌前端
 
 KV Cache 和 Metrics service 当前不写 Redis，也不维护本地 KV 索引。HTTP `/v1` 业务路由和 gRPC 方法尚未实现。
 
+## Layer E / F 计划
+
+以上是**当前**数据流。按分层设计，KV Cache 路径最终由六层构成：
+
+| Layer | 职责 | 文档 |
+| --- | --- | --- |
+| A: Kafka Ingress | 从 Kafka 拉取原始消息，保留 topic/partition/offset/header | `pkg/consumer` |
+| B: Decode & Normalize | 解码 msgpack payload，统一成标准 `PlacementEvent` | 待补 |
+| C: Sequence Cursor | 基于 `engine_seq` 去重、顺序判断、gap 识别与 barrier 处理 | `pkg/cursor` |
+| D: Sharded Apply Workers | 将可信事件应用到内存 HashCache，维护正反向索引 | [layer-d-sharded-apply-workers.md](layer-d-sharded-apply-workers.md) |
+| **E: Redis Sink** | **异步批量把内存账本变更写入 Redis，作为 snapshot / WAL** | [layer-e-redis-sink.md](layer-e-redis-sink.md) |
+| **F: Recovery & Observation** | **启动时从 Redis 恢复并追 Kafka 补齐，同时暴露 ready/lag/gap/stale/redis_ack 指标** | [layer-f-recovery-observation.md](layer-f-recovery-observation.md) |
+
+Redis 接入规范复用 [redis-usage.md](redis-usage.md) 中 meta-manager 已跑通的 kedis 范式。
+
 ## 模块
 
 | 模块 | 当前职责 |

@@ -68,28 +68,44 @@ func (c *Cache) ClearRank(worker WorkerKey) error {
 	return nil
 }
 
-// validateBatchLocked 验证完整 batch，不修改索引。调用方必须持有写锁。
+// validateBatchLocked 对整个 KVEventBatch 做"预检"，只读校验、不修改任何索引。
 func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
-	// proposedParents 同时校验同一 batch 内重复出现的 PrefixHash。
+	// proposedParents 用于跟踪本 batch 内每个 PrefixHash 声明的 parent，
+	// 以校验同一 batch 内重复出现的 PrefixHash 是否 parent 一致。
+	// key: 当前 block 的 hash；value: 该 block 声明的 parent（可能为 nil，表示根节点）。
 	proposedParents := make(map[PrefixHash]*PrefixHash)
 
 	for eventIndex, event := range batch.Events {
 		switch event.Kind {
 		case kvevent.KindBlockStored:
+			// BlockStored 事件必须携带至少一个 hash，否则视为非法事件。
 			if len(event.Hashes) == 0 {
 				return fmt.Errorf("%w: event[%d] BlockStored has no hashes", ErrInvalidEvent, eventIndex)
 			}
+			// 存储介质（HBM / DRAM / SSD 等）是 block 的关键属性，不允许为空。
 			if event.Medium == "" {
 				return fmt.Errorf("%w: event[%d] BlockStored has empty medium", ErrInvalidEvent, eventIndex)
 			}
 
+			// event.Parent 是本 event 中第一个 block 的父 hash；
+			// 后续 block 的 parent 会在循环中被更新为其前一个 block 的 hash，
+			// 从而形成一条"链式前缀"：Hashes[i] 的 parent 是 Hashes[i-1]。
 			parent := prefixHashFromInt64(event.Parent)
 			for hashIndex, rawHash := range event.Hashes {
 				hash := PrefixHash(rawHash)
+
+				// 校验点 1：禁止自引用——一个 block 不能把自己当作 parent，
+				// 否则会形成自环，破坏前缀树结构。
+				// 由于 parent 在循环中会被更新为前一个 hash，此处同时也隐式禁止了
+				// 同一 event 内相邻两个 block hash 相等的情况。
 				if parent != nil && hash == *parent {
 					return fmt.Errorf("%w: event[%d] hash[%d]=%d references itself as parent",
 						ErrInvalidEvent, eventIndex, hashIndex, hash)
 				}
+
+				// 校验点 2：与已有 cache 状态的 parent 一致性。
+				// 若该 hash 已存在于 cache，则其 ParentHash 必须与本次声明完全一致，
+				// 否则说明同一 hash 出现了两条不同的前缀路径，视为冲突。
 				if node := c.nodes[hash]; node != nil && !sameParent(node.ParentHash, parent) {
 					return &ParentConflictError{
 						Hash:           hash,
@@ -97,6 +113,9 @@ func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
 						IncomingParent: clonePrefixHash(parent),
 					}
 				}
+
+				// 校验点 3：同一 batch 内不同事件（或不同位置）对同一 hash
+				// 声明的 parent 必须一致，避免 batch 内部自相矛盾。
 				if existing, exists := proposedParents[hash]; exists && !sameParent(existing, parent) {
 					return &ParentConflictError{
 						Hash:           hash,
@@ -104,19 +123,30 @@ func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
 						IncomingParent: clonePrefixHash(parent),
 					}
 				}
+
+				// 记录本 batch 内该 hash 的 parent 声明，供后续事件比对；
+				// clonePrefixHash 用于隔离外部修改，避免共享底层引用。
 				proposedParents[hash] = clonePrefixHash(parent)
+
+				// 将 parent 前移一位：下一个 block 的 parent 是当前 block 的 hash，
+				// 从而串成一条前缀链。
 				parent = prefixHashPointer(hash)
 			}
 
 		case kvevent.KindBlockRemoved:
+			// BlockRemoved 事件同样必须携带至少一个待删除的 hash。
 			if len(event.Hashes) == 0 {
 				return fmt.Errorf("%w: event[%d] BlockRemoved has no hashes", ErrInvalidEvent, eventIndex)
 			}
 
 		case kvevent.KindAllBlocksCleared:
+			// AllBlocksCleared 语义特殊（整机/整 rank 清空），
+			// 不允许混在普通 batch 中处理，必须通过 ClearRank 专用通道，
+			// 以避免与其他事件在同一 batch 内产生歧义。
 			return fmt.Errorf("%w: AllBlocksCleared must use ClearRank", ErrInvalidEvent)
 
 		default:
+			// 兜底：不支持的事件类型一律拒绝，防止未来新增枚举时被静默忽略。
 			return fmt.Errorf("%w: unsupported event kind %q", ErrInvalidEvent, event.Kind)
 		}
 	}
