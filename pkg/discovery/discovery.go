@@ -44,7 +44,7 @@ type Discovery struct {
 	closeOnce sync.Once
 }
 
-func New(ctx context.Context, kubeconfigs map[string]string, excludedDC, portEnvKey string) (*Discovery, error) {
+func New(ctx, syncCtx context.Context, kubeconfigs map[string]string, excludedDC, portEnvKey string) (*Discovery, error) {
 	if portEnvKey == "" {
 		portEnvKey = defaultPortEnvKey
 	}
@@ -71,9 +71,9 @@ func New(ctx context.Context, kubeconfigs map[string]string, excludedDC, portEnv
 		controller.start(ctx)
 	}
 	for _, controller := range d.controllers {
-		if !controller.waitForCacheSync(ctx) {
+		if !controller.waitForCacheSync(syncCtx) {
 			d.Close()
-			return nil, fmt.Errorf("cluster %q: Pod informer cache sync failed", controller.clusterName)
+			return nil, fmt.Errorf("cluster %q: Pod informer cache sync failed: %w", controller.clusterName, syncCtx.Err())
 		}
 	}
 

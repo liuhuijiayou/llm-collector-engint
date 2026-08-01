@@ -20,6 +20,9 @@ Vite 默认监听 `http://localhost:5173`，并把 `/v1/*` 和 `/healthz` 代理
 
 ```bash
 MY_POD_NAME=lucario-local \
+KWS_SERVICE_NAME=lucario \
+KWS_SERVICE_PAZ=LOCAL \
+KWS_SERVICE_STAGE=DEVELOPMENT \
 KCONF_KEY=lucario.runtime \
 AUTO_PORT0=8080 \
 AUTO_PORT1=50051 \

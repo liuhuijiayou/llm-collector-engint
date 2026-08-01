@@ -39,7 +39,11 @@ type handleContext struct {
 
 // Handle 编排 Layer B→C→D：先解码领域事件，再用 Sequence Cursor 判断可信度，
 // 最后应用到 Layer D。只有 Layer D 成功后才提交游标。
-func (svc *Service) Handle(msg events.KafkaKVEventMessage) events.Result {
+//
+// isLeader 表示本 Pod 当前是否持有 leader lease。Layer C/D 仅操作本地内存状态，
+// 所有副本都必须应用，否则一旦成为 leader 会出现状态空洞；该参数留给 Layer E
+// （Redis Sink）落地后用于门控外部写入副作用。
+func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
 	ctx, err := decodeHandleContext(msg)
 	if err != nil {
 		return handleDecodeError(msg, err)

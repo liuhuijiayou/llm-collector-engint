@@ -18,18 +18,26 @@ import (
 )
 
 const (
+	// TypeKV 标识 KV 缓存事件处理路由。
 	TypeKV = "kv"
-	// TypeMetrics = "metrics" // metrics 事件暂不处理（见下方注释）
+	// TypeMetrics 标识引擎指标事件处理路由。当前传输 topic 不产出该类事件，
+	// 路由分支预留以保持处理链路结构完整。
+	TypeMetrics = "metrics"
 )
 
+// Disposition 表示一条消息的处理结论，决定 consumer 是否推进、重试或丢弃。
 type Disposition uint8
 
 const (
+	// Ack 表示已成功处理，可继续消费后续消息。
 	Ack Disposition = iota
+	// Retry 表示遇到可能是临时性的失败，应在退避后重试同一条消息。
 	Retry
+	// Drop 表示遇到不可重试的协议/数据错误，记录后丢弃以避免阻塞分区。
 	Drop
 )
 
+// Result 是一次 handler 调用的结论，Err 用于日志与可观测，不用于控制流。
 type Result struct {
 	Disposition Disposition
 	Err         error
@@ -68,41 +76,15 @@ func (m KafkaKVEventMessage) Validate() error {
 	return nil
 }
 
-// ── 以下为旧的 JSON Layer B 契约，Layer A 落地后不再使用；Layer B 真实结构
-//    （KVEventBatch + BlockStored / BlockRemoved / AllBlocksCleared）将在后续实现。──
-//
-// type Envelope struct {
-// 	Type    string        `json:"type"`
-// 	KV      *KVEvent      `json:"kv,omitempty"`
-// 	Metrics *MetricsEvent `json:"metrics,omitempty"`
-// }
-//
-// type KVEvent struct {
-// 	Model       string  `json:"model"`
-// 	InstanceID  string  `json:"instance_id"`
-// 	Kind        string  `json:"kind"`
-// 	BlockHashes []int64 `json:"block_hashes"`
-// }
-//
-// metrics 事件暂不处理：
-// type MetricsEvent struct {
-// 	InstanceID  string             `json:"instance_id"`
-// 	TimestampMs int64              `json:"timestamp_ms,omitempty"`
-// 	Values      map[string]float64 `json:"values"`
-// }
-//
-// func (e Envelope) Validate() error {
-// 	switch e.Type {
-// 	case TypeKV:
-// 		if e.KV == nil || e.KV.Model == "" || e.KV.InstanceID == "" {
-// 			return fmt.Errorf("invalid kv event")
-// 		}
-// 	case TypeMetrics:
-// 		if e.Metrics == nil || e.Metrics.InstanceID == "" {
-// 			return fmt.Errorf("invalid metrics event")
-// 		}
-// 	default:
-// 		return fmt.Errorf("unknown event type %q", e.Type)
-// 	}
-// 	return nil
-// }
+// RouteOf 依据 Layer A 传输信封的 ZMQ 主题过滤器判别处理路由。
+// 传输信封本身不带类型判别字段，Topic 是唯一可用的路由依据：空 Topic 与 "kv"
+// 都视为 KV 事件；"metrics" 预留给后续指标事件。未知 Topic 归为 KV，因为该
+// Kafka topic 当前只承载 KV 事件，未知值更可能是生产端新增的主题过滤器变体。
+func RouteOf(m KafkaKVEventMessage) string {
+	switch string(m.Topic) {
+	case TypeMetrics:
+		return TypeMetrics
+	default:
+		return TypeKV
+	}
+}

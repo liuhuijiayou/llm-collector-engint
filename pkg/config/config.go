@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -13,21 +14,17 @@ import (
 )
 
 type Runtime struct {
-	Bizdef                      string            `json:"bizdef"`
-	KESSServiceName             string            `json:"kess_service_name"`
-	KafkaTopic                  string            `json:"kafka_topic"`
-	KafkaGroup                  string            `json:"kafka_group"`
-	KafkaCommitBatchSize        int               `json:"kafka_commit_batch_size"`
-	KafkaCommitIntervalSeconds  int               `json:"kafka_commit_interval_seconds"`
-	KafkaPartitionQueueCapacity int               `json:"kafka_partition_queue_capacity"`
-	RedisResource               string            `json:"redis_resource"`
-	LeaderLeaseSeconds          int               `json:"leader_lease_seconds"`
-	LeaderRenewSeconds          int               `json:"leader_renew_seconds"`
-	K8SMap                      map[string]string `json:"k8s_map"`
-	ExcludedDC                  string            `json:"excluded_dc"`
-	DiscoveryK8S                *DiscoveryK8S     `json:"discovery_k8s"`
-	HTTPPort                    int               `json:"-"`
-	GRPCPort                    int               `json:"-"`
+	Bizdef             string            `json:"bizdef"`
+	KESSServiceName    string            `json:"kess_service_name"`
+	KafkaTopic         string            `json:"kafka_topic"`
+	RedisResource      string            `json:"redis_resource"`
+	LeaderLeaseSeconds int               `json:"leader_lease_seconds"`
+	LeaderRenewSeconds int               `json:"leader_renew_seconds"`
+	K8SMap             map[string]string `json:"k8s_map"`
+	ExcludedDC         string            `json:"excluded_dc"`
+	DiscoveryK8S       *DiscoveryK8S     `json:"discovery_k8s"`
+	HTTPPort           int               `json:"-"`
+	GRPCPort           int               `json:"-"`
 }
 
 type DiscoveryK8S struct {
@@ -65,35 +62,25 @@ func Load() (Runtime, error) {
 
 func Parse(raw string) (Runtime, error) {
 	var cfg Runtime
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
 		return Runtime{}, fmt.Errorf("decode Kconf JSON: %w", err)
 	}
-	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.KafkaGroup == "" || cfg.RedisResource == "" {
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return Runtime{}, fmt.Errorf("decode Kconf JSON: trailing data")
+	}
+	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.RedisResource == "" {
 		return Runtime{}, fmt.Errorf("Kconf JSON has required empty fields")
 	}
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {
 		return Runtime{}, fmt.Errorf("leader_lease_seconds must be greater than leader_renew_seconds, both positive")
-	}
-	if cfg.KafkaCommitBatchSize < 0 || cfg.KafkaCommitIntervalSeconds < 0 || cfg.KafkaPartitionQueueCapacity < 0 {
-		return Runtime{}, fmt.Errorf("kafka commit batch size, interval, and partition queue capacity must not be negative")
-	}
-	if cfg.KafkaCommitBatchSize == 0 {
-		cfg.KafkaCommitBatchSize = 1000
-	}
-	if cfg.KafkaCommitIntervalSeconds == 0 {
-		cfg.KafkaCommitIntervalSeconds = 3
-	}
-	if cfg.KafkaPartitionQueueCapacity == 0 {
-		cfg.KafkaPartitionQueueCapacity = 1000
 	}
 	return cfg, nil
 }
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
 func (c Runtime) Renew() time.Duration { return time.Duration(c.LeaderRenewSeconds) * time.Second }
-func (c Runtime) KafkaCommitInterval() time.Duration {
-	return time.Duration(c.KafkaCommitIntervalSeconds) * time.Second
-}
 
 func envPort(name string) (int, error) {
 	value := strings.TrimSpace(os.Getenv(name))

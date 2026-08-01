@@ -1,10 +1,11 @@
-// Package leader provides a Redis lease for Lucario's single active replica.
+// Package leader provides a Redis lease for Lucario's event leader.
 package leader
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -17,23 +18,54 @@ const releaseScript = `if redis.call("GET", KEYS[1]) == ARGV[1] then return redi
 
 const RedisKey = "lucario:leader"
 
+var errLeaseLost = errors.New("leader lease lost")
+
+type renewResult struct {
+	ok  bool
+	err error
+}
+
 type Elector struct {
-	redis *redis.Client
-	key   string
-	lease time.Duration
-	renew time.Duration
+	backend leaseBackend
+	key     string
+	lease   time.Duration
+	renew   time.Duration
+}
+
+type leaseBackend interface {
+	acquire(key, token string, lease time.Duration) (bool, error)
+	renew(key, token string, lease time.Duration) (bool, error)
+	release(key, token string) error
+}
+
+type redisLeaseBackend struct {
+	client *redis.Client
+}
+
+func (b redisLeaseBackend) acquire(key, token string, lease time.Duration) (bool, error) {
+	return b.client.Commands().SetNX(key, token, lease).Result()
+}
+
+func (b redisLeaseBackend) renew(key, token string, lease time.Duration) (bool, error) {
+	result, err := b.client.Commands().Eval(renewScript, []string{key}, token, lease.Milliseconds()).Int64()
+	return result == 1, err
+}
+
+func (b redisLeaseBackend) release(key, token string) error {
+	_, err := b.client.Commands().Eval(releaseScript, []string{key}, token).Int64()
+	return err
 }
 
 func New(redis *redis.Client, key string, lease, renew time.Duration) (*Elector, error) {
 	if key == "" || lease <= renew || renew <= 0 {
 		return nil, fmt.Errorf("invalid leader lease configuration")
 	}
-	return &Elector{redis: redis, key: key, lease: lease, renew: renew}, nil
+	return &Elector{backend: redisLeaseBackend{client: redis}, key: key, lease: lease, renew: renew}, nil
 }
 
-// Run invokes run only while this process holds the Redis lease.
-// It returns when the leader epoch ends so the caller can fail closed.
-func (e *Elector) Run(ctx context.Context, run func(context.Context) error, onLeaseLost func()) error {
+// Run publishes each conservative local lease deadline. Lease loss clears the
+// deadline and starts a new election.
+func (e *Elector) Run(ctx context.Context, onLease func(time.Time), onLeaseLost func()) error {
 	for ctx.Err() == nil {
 		token, err := newToken()
 		if err != nil {
@@ -43,11 +75,28 @@ func (e *Elector) Run(ctx context.Context, run func(context.Context) error, onLe
 			}
 			continue
 		}
-		acquired, err := e.redis.Commands().SetNX(e.key, token, e.lease).Result()
+		acquireStarted := time.Now()
+		acquired, err := e.backend.acquire(e.key, token, e.lease)
+		if ctx.Err() != nil {
+			if err == nil && acquired {
+				e.release(token)
+			}
+			break
+		}
 		if err != nil {
 			slog.Error("acquire leader lease", "error", err)
 		} else if acquired {
-			return e.runEpoch(ctx, token, run, onLeaseLost)
+			deadline := acquireStarted.Add(e.lease)
+			if !time.Now().Before(deadline) {
+				e.release(token)
+				slog.Error("acquired leader lease after local deadline", "key", e.key)
+			} else {
+				err = e.runEpoch(ctx, token, deadline, onLease, onLeaseLost)
+				if !errors.Is(err, errLeaseLost) {
+					return err
+				}
+				slog.Error("leader epoch lost", "error", err)
+			}
 		}
 		if !wait(ctx, time.Second) {
 			break
@@ -56,48 +105,58 @@ func (e *Elector) Run(ctx context.Context, run func(context.Context) error, onLe
 	return nil
 }
 
-func (e *Elector) runEpoch(ctx context.Context, token string, run func(context.Context) error, onLeaseLost func()) error {
+func (e *Elector) runEpoch(ctx context.Context, token string, deadline time.Time, onLease func(time.Time), onLeaseLost func()) error {
 	slog.Info("leader lease acquired", "key", e.key)
-	epochCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- run(epochCtx) }()
+	onLease(deadline)
 	ticker := time.NewTicker(e.renew)
 	defer ticker.Stop()
+	deadlineTimer := time.NewTimer(time.Until(deadline))
+	defer deadlineTimer.Stop()
+	lose := func(err error) error {
+		onLeaseLost()
+		e.release(token)
+		return fmt.Errorf("%w: %v", errLeaseLost, err)
+	}
 	for {
 		select {
-		case err := <-done:
-			cancel()
-			e.release(token)
-			return err
 		case <-ctx.Done():
-			cancel()
-			for {
-				select {
-				case <-done:
-					e.release(token)
-					return nil
-				case <-ticker.C:
-					_, _ = e.redis.Commands().Eval(renewScript, []string{e.key}, token, e.lease.Milliseconds()).Int64()
-				}
-			}
+			e.release(token)
+			return nil
+		case <-deadlineTimer.C:
+			return lose(fmt.Errorf("local leader lease deadline exceeded"))
 		case <-ticker.C:
-			ok, err := e.redis.Commands().Eval(renewScript, []string{e.key}, token, e.lease.Milliseconds()).Int64()
-			if err == nil && ok == 1 {
-				continue
+			renewStarted := time.Now()
+			result := make(chan renewResult, 1)
+			go func() {
+				ok, err := e.backend.renew(e.key, token, e.lease)
+				result <- renewResult{ok: ok, err: err}
+			}()
+			select {
+			case <-ctx.Done():
+				e.release(token)
+				return nil
+			case <-deadlineTimer.C:
+				return lose(fmt.Errorf("local leader lease deadline exceeded"))
+			case renewed := <-result:
+				if renewed.err != nil {
+					return lose(renewed.err)
+				}
+				if !renewed.ok {
+					return lose(fmt.Errorf("leader lease no longer owned"))
+				}
+				deadline = renewStarted.Add(e.lease)
+				if !time.Now().Before(deadline) {
+					return lose(fmt.Errorf("renewed leader lease after local deadline"))
+				}
+				onLease(deadline)
+				resetTimer(deadlineTimer, time.Until(deadline))
 			}
-			if err == nil {
-				err = fmt.Errorf("leader lease no longer owned")
-			}
-			onLeaseLost()
-			cancel()
-			<-done
-			return err
 		}
 	}
 }
 
 func (e *Elector) release(token string) {
-	if _, err := e.redis.Commands().Eval(releaseScript, []string{e.key}, token).Int64(); err != nil {
+	if err := e.backend.release(e.key, token); err != nil {
 		slog.Error("release leader lease", "error", err)
 	}
 }
@@ -119,4 +178,14 @@ func wait(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+func resetTimer(timer *time.Timer, delay time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(delay)
 }

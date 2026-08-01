@@ -4,9 +4,9 @@ package consumer
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,24 +16,40 @@ import (
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 )
 
+// 重试参数。Kafka 使用框架自动提交，Dispatch 阻塞会挡住同一分区后续消息，
+// 因此重试必须有界：最坏累计退避约 10s 后放弃并按 Drop 处理。
+const (
+	retryInitialDelay = 100 * time.Millisecond
+	retryMaxDelay     = 5 * time.Second
+	retryMaxAttempts  = 6
+)
+
 type Consumer struct {
-	consumer  fwkafka.KsKafkaConsumer
-	kv        *kvcache.Service
-	metrics   *metrics.Service
-	claim     *claim
-	committer *committer
-	closing   atomic.Bool
+	consumer      fwkafka.KsKafkaConsumer
+	handleKV      func(events.KafkaKVEventMessage, bool) events.Result
+	handleMetrics func(events.KafkaKVEventMessage, bool) events.Result
+	isLeader      func() bool
+	closing       atomic.Bool
+	started       chan struct{}
+	done          chan struct{}
+	stop          chan struct{}
 }
 
-func New(topic, group, bizdef string, commitBatchSize int, commitInterval time.Duration, partitionQueueCapacity int, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
-	if commitBatchSize <= 0 || commitInterval <= 0 || partitionQueueCapacity <= 0 {
-		return nil, fmt.Errorf("kafka commit batch size, interval, and partition queue capacity must be positive")
+func New(topic, group, bizdef string, isLeader func() bool, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
+	if isLeader == nil {
+		return nil, fmt.Errorf("isLeader is required")
 	}
-	c := &Consumer{kv: kv, metrics: metrics, committer: newCommitter(commitBatchSize, commitInterval)}
-	c.claim = &claim{prepare: c.prepare, committer: c.committer, partitionQueueCapacity: partitionQueueCapacity}
+	c := &Consumer{
+		handleKV:      kv.Handle,
+		handleMetrics: metrics.Handle,
+		isLeader:      isLeader,
+		started:       make(chan struct{}),
+		done:          make(chan struct{}),
+		stop:          make(chan struct{}),
+	}
 	consumer, err := fwkafka.NewKsKafkaConsumerWithParameter(fwkafka.ConsumerParameter{
 		BizDif: bizdef, Name: "lucario", Topic: topic, GroupID: group,
-		ManualClaim: c.claim, ManualCommit: true, ManualMark: true,
+		Claim: claim{dispatch: c.Dispatch},
 	})
 	if err != nil {
 		return nil, err
@@ -43,7 +59,8 @@ func New(topic, group, bizdef string, commitBatchSize int, commitInterval time.D
 }
 
 func (c *Consumer) Start() error {
-	c.committer.start()
+	close(c.started)
+	defer close(c.done)
 	c.consumer.Start()
 	if c.closing.Load() {
 		return nil
@@ -51,303 +68,114 @@ func (c *Consumer) Start() error {
 	return fmt.Errorf("kafka consumer stopped unexpectedly")
 }
 
-func (c *Consumer) Close() error {
-	c.closing.Store(true)
-	err := c.consumer.Close()
-	if c.claim != nil {
-		c.claim.wait()
-	}
-	c.committer.stop()
-	return err
+func (c *Consumer) Started() <-chan struct{} {
+	return c.started
 }
 
-func (c *Consumer) Dispatch(value []byte) events.Result {
-	return c.prepare(value).handle()
+func (c *Consumer) Close(ctx context.Context) error {
+	c.closing.Store(true)
+	// 关闭 stop 通道，唤醒仍在退避等待的 Dispatch，避免 Close 被重试拖住。
+	close(c.stop)
+	closed := make(chan error, 1)
+	go func() { closed <- c.consumer.Close() }()
+	var closeErr error
+	select {
+	case closeErr = <-closed:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-c.started:
+		select {
+		case <-c.done:
+			return closeErr
+		case <-ctx.Done():
+			return errors.Join(closeErr, ctx.Err())
+		}
+	default:
+		return closeErr
+	}
+}
+
+// Dispatch 处理一条 Kafka record。Retry 结论在此有界退避重试，重试耗尽或收到
+// Drop 时返回错误交由调用方记录日志；offset 提交仍由 Kafka 框架自动完成。
+func (c *Consumer) Dispatch(value []byte) error {
+	p := c.prepare(value)
+	if p.dropErr != nil {
+		return p.dropErr
+	}
+	delay := retryInitialDelay
+	for attempt := 1; ; attempt++ {
+		result := p.handle()
+		switch result.Disposition {
+		case events.Ack:
+			return nil
+		case events.Drop:
+			return result.Err
+		case events.Retry:
+			if attempt >= retryMaxAttempts {
+				return fmt.Errorf("drop after %d attempts: %w", attempt, result.Err)
+			}
+			slog.Warn("retry Kafka event", "error", result.Err, "type", p.typeName, "attempt", attempt, "retry_after", delay)
+		default:
+			return fmt.Errorf("invalid Kafka event disposition %d", result.Disposition)
+		}
+		if !c.wait(delay) {
+			return fmt.Errorf("abort retry on shutdown: %w", result.Err)
+		}
+		delay = min(delay*2, retryMaxDelay)
+	}
+}
+
+// wait 在退避期间等待，返回 false 表示 consumer 正在关闭、应放弃重试。
+func (c *Consumer) wait(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-c.stop:
+		return false
+	}
 }
 
 type preparedEvent struct {
 	typeName string
 	handle   func() events.Result
+	dropErr  error
 }
 
 func (c *Consumer) prepare(value []byte) preparedEvent {
 	// Layer A：解码 msgpack 传输信封并校验传输层不变量。
 	msg, err := events.DecodeMessage(value)
 	if err != nil {
-		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
+		return preparedEvent{dropErr: err}
 	}
 	if err := msg.Validate(); err != nil {
-		return preparedEvent{handle: func() events.Result { return events.Result{Disposition: events.Drop, Err: err} }}
+		return preparedEvent{dropErr: err}
 	}
-	// 传输层只有 KV 一种，统一路由到 kv handler。
-	// Layer B（解 Payload 里的 KVEventBatch）和 metrics 事件在后续实现。
-	return preparedEvent{typeName: events.TypeKV, handle: func() events.Result { return c.kv.Handle(msg) }}
+	switch route := events.RouteOf(msg); route {
+	case events.TypeKV:
+		return preparedEvent{typeName: events.TypeKV, handle: func() events.Result { return c.handleKV(msg, c.isLeader()) }}
+	case events.TypeMetrics:
+		// 传输层当前不产出 metrics 事件；分支预留以保持路由结构完整。
+		return preparedEvent{typeName: events.TypeMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
+	default:
+		return preparedEvent{dropErr: fmt.Errorf("unknown transport route %q", route)}
+	}
 }
 
 type claim struct {
-	dispatch               func([]byte) events.Result
-	prepare                func([]byte) preparedEvent
-	committer              *committer
-	partitionQueueCapacity int
-	mu                     sync.Mutex
-	states                 map[partitionKey]*partitionState
-	wg                     sync.WaitGroup
+	dispatch func([]byte) error
 }
 
-func (c *claim) Consume(value []byte, ctx fwkafka.MessageContext, session fwkafka.KSConsumerSession) {
-	c.enqueue(value, ctx, session)
-}
-
-func (c *claim) enqueue(value []byte, ctx fwkafka.MessageContext, session kafkaSession) {
-	prepared := c.prepare(value)
-	c.state(ctx, session).enqueue(&queuedEvent{value: value, ctx: ctx, preparedEvent: prepared})
-}
-
-func (c *claim) consume(value []byte, ctx fwkafka.MessageContext, session kafkaSession) {
-	if c.process(value, ctx, session, func() events.Result { return c.dispatch(value) }) {
-		c.committer.mark(session, ctx)
-	}
-}
-
-func (c *claim) process(value []byte, ctx fwkafka.MessageContext, session kafkaSession, handle func() events.Result) bool {
-	delay := 100 * time.Millisecond
-	attempt := 0
-	for {
-		result := handle()
-		switch result.Disposition {
-		case events.Ack:
-			return true
-		case events.Drop:
-			slog.Error("drop Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "payload_bytes", len(value), "payload_sha256", fmt.Sprintf("%x", sha256.Sum256(value)))
-			return true
-		case events.Retry:
-			attempt++
-			slog.Error("retry Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "attempt", attempt, "retry_after", delay)
-		default:
-			result.Err = fmt.Errorf("invalid Kafka event disposition %d", result.Disposition)
-			attempt++
-			slog.Error("retry Kafka event", "error", result.Err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "attempt", attempt, "retry_after", delay)
+func (c claim) Consume(value []byte, ctx fwkafka.MessageContext) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			slog.Error("drop Kafka event after handler panic", "panic", recovered, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "payload_bytes", len(value), "payload_sha256", fmt.Sprintf("%x", sha256.Sum256(value)))
 		}
-		if !wait(session.Context(), delay) {
-			return false
-		}
-		delay = min(delay*2, 5*time.Second)
-	}
-}
-
-type partitionKey struct {
-	topic     string
-	partition int32
-	ctx       context.Context
-}
-
-type partitionState struct {
-	claim   *claim
-	session kafkaSession
-	key     partitionKey
-	mu      sync.Mutex
-	slots   chan struct{}
-	queues  map[string][]*queuedEvent
-	running map[string]bool
-	pending []*queuedEvent
-}
-
-type queuedEvent struct {
-	preparedEvent
-	value []byte
-	ctx   fwkafka.MessageContext
-	done  bool
-}
-
-func (c *claim) state(ctx fwkafka.MessageContext, session kafkaSession) *partitionState {
-	key := partitionKey{topic: ctx.Topic, partition: ctx.Partition, ctx: session.Context()}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.states == nil {
-		c.states = make(map[partitionKey]*partitionState)
-	}
-	if state := c.states[key]; state != nil {
-		return state
-	}
-	state := &partitionState{claim: c, session: session, key: key, slots: make(chan struct{}, c.partitionQueueCapacity), queues: make(map[string][]*queuedEvent), running: make(map[string]bool)}
-	c.states[key] = state
-	go func() {
-		<-key.ctx.Done()
-		c.committer.commitSession(session)
-		c.mu.Lock()
-		delete(c.states, key)
-		c.mu.Unlock()
 	}()
-	return state
-}
-
-func (s *partitionState) enqueue(event *queuedEvent) {
-	select {
-	case s.slots <- struct{}{}:
-	case <-s.session.Context().Done():
-		return
-	}
-	s.mu.Lock()
-	s.pending = append(s.pending, event)
-	s.queues[event.typeName] = append(s.queues[event.typeName], event)
-	if !s.running[event.typeName] {
-		s.running[event.typeName] = true
-		s.claim.wg.Add(1)
-		go s.run(event.typeName)
-	}
-	s.mu.Unlock()
-}
-
-func (s *partitionState) run(typeName string) {
-	defer s.claim.wg.Done()
-	for {
-		s.mu.Lock()
-		queue := s.queues[typeName]
-		if len(queue) == 0 || s.session.Context().Err() != nil {
-			delete(s.queues, typeName)
-			delete(s.running, typeName)
-			s.mu.Unlock()
-			return
-		}
-		event := queue[0]
-		s.queues[typeName] = queue[1:]
-		s.mu.Unlock()
-
-		if !s.claim.process(event.value, event.ctx, s.session, event.handle) {
-			return
-		}
-		s.complete(event)
-	}
-}
-
-func (s *partitionState) complete(event *queuedEvent) {
-	s.mu.Lock()
-	event.done = true
-	var completed []*queuedEvent
-	for len(s.pending) > 0 && s.pending[0].done {
-		completed = append(completed, s.pending[0])
-		s.pending = s.pending[1:]
-	}
-	s.mu.Unlock()
-	for _, event := range completed {
-		s.claim.committer.mark(s.session, event.ctx)
-	}
-	for range completed {
-		<-s.slots
-	}
-}
-
-func (c *claim) wait() {
-	c.wg.Wait()
-}
-
-type kafkaSession interface {
-	Context() context.Context
-	MarkOffsetByContext(fwkafka.MessageContext)
-	Commit()
-}
-
-type committer struct {
-	mu        sync.Mutex
-	sessions  map[context.Context]*sessionMarks
-	dirty     int
-	batch     int
-	interval  time.Duration
-	stopCh    chan struct{}
-	done      chan struct{}
-	startOnce sync.Once
-	stopOnce  sync.Once
-}
-
-type sessionMarks struct {
-	session kafkaSession
-	dirty   int
-}
-
-func newCommitter(batch int, interval time.Duration) *committer {
-	return &committer{sessions: make(map[context.Context]*sessionMarks), batch: batch, interval: interval, stopCh: make(chan struct{}), done: make(chan struct{})}
-}
-
-func (c *committer) start() {
-	c.startOnce.Do(func() { go c.run() })
-}
-
-func (c *committer) run() {
-	ticker := time.NewTicker(c.interval)
-	defer ticker.Stop()
-	defer close(c.done)
-	for {
-		select {
-		case <-ticker.C:
-			c.commit()
-		case <-c.stopCh:
-			c.commit()
-			return
-		}
-	}
-}
-
-func (c *committer) mark(session kafkaSession, ctx fwkafka.MessageContext) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if session.Context().Err() != nil {
-		return
-	}
-	session.MarkOffsetByContext(ctx)
-	marks := c.sessions[session.Context()]
-	if marks == nil {
-		marks = &sessionMarks{session: session}
-		c.sessions[session.Context()] = marks
-	}
-	marks.dirty++
-	c.dirty++
-	if c.dirty >= c.batch {
-		c.commitLocked()
-	}
-}
-
-func (c *committer) commit() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.commitLocked()
-}
-
-func (c *committer) commitLocked() {
-	if c.dirty == 0 {
-		return
-	}
-	for key, marks := range c.sessions {
-		marks.session.Commit()
-		delete(c.sessions, key)
-	}
-	c.dirty = 0
-}
-
-func (c *committer) commitSession(session kafkaSession) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	marks := c.sessions[session.Context()]
-	if marks == nil {
-		return
-	}
-	marks.session.Commit()
-	c.dirty -= marks.dirty
-	delete(c.sessions, session.Context())
-}
-
-func (c *committer) stop() {
-	c.start()
-	c.stopOnce.Do(func() { close(c.stopCh) })
-	<-c.done
-}
-
-func wait(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+	if err := c.dispatch(value); err != nil {
+		slog.Error("drop Kafka event", "error", err, "topic", ctx.Topic, "partition", ctx.Partition, "offset", ctx.Offset, "payload_bytes", len(value), "payload_sha256", fmt.Sprintf("%x", sha256.Sum256(value)))
 	}
 }

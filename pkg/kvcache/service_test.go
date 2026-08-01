@@ -14,33 +14,33 @@ func TestHandleSequenceCursorLifecycle(t *testing.T) {
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
 
 	// A new stream must start from an isolated AllBlocksCleared clear barrier.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateHealthy, 10)
 
 	// A continuous event is applied and committed.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 11, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 11, 0,
 		[]interface{}{storedEvent(101, nil)})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateHealthy, 11)
 	assertServiceMatch(t, svc, WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}, 1)
 
 	// Duplicate delivery is acknowledged without advancing.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 11, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 11, 0,
 		[]interface{}{storedEvent(101, nil)})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateHealthy, 11)
 
 	// Missing 12 marks only this stream stale and does not advance the cursor.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 13, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 13, 0,
 		[]interface{}{storedEvent(103, int64Ptr(102))})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateStale, 11)
 
 	// Ordinary events remain ignored while stale.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 14, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 14, 0,
 		[]interface{}{storedEvent(104, int64Ptr(103))})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateStale, 11)
 
 	// A restart clear barrier is evaluated before sequence rollback and recovers the stream.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 1, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 1, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateHealthy, 1)
 	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
@@ -52,12 +52,12 @@ func TestHandleParentConflictMarksStreamStale(t *testing.T) {
 	svc := New(nil, nil)
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 11, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 11, 0,
 		[]interface{}{storedEvent(101, int64Ptr(100))})), events.Ack)
 
-	result := svc.Handle(testMessage(t, "engine-a", 12, 0,
+	result := handle(svc, testMessage(t, "engine-a", 12, 0,
 		[]interface{}{storedEvent(101, int64Ptr(999))}))
 	if result.Disposition != events.Drop || !errors.Is(result.Err, ErrParentConflict) {
 		t.Fatalf("conflict result=%+v, want parent-conflict Drop", result)
@@ -69,14 +69,14 @@ func TestHandleParentConflictMarksStreamStale(t *testing.T) {
 func TestHandleMaintainsIndependentRankCursors(t *testing.T) {
 	svc := New(nil, nil)
 	for rank, sequence := range map[int]uint64{0: 10, 1: 20} {
-		assertDisposition(t, svc.Handle(testMessage(t, "engine-a", sequence, rank,
+		assertDisposition(t, handle(svc, testMessage(t, "engine-a", sequence, rank,
 			[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 	}
 
 	// rank 0 becomes stale, rank 1 remains healthy and can advance.
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 13, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 13, 0,
 		[]interface{}{storedEvent(103, int64Ptr(102))})), events.Ack)
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 21, 1,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 21, 1,
 		[]interface{}{storedEvent(201, nil)})), events.Ack)
 	assertCursor(t, svc, cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}, cursor.StateStale, 10)
 	assertCursor(t, svc, cursor.Key{InstanceName: "engine-a", AttnDPRank: 1}, cursor.StateHealthy, 21)
@@ -85,10 +85,10 @@ func TestHandleMaintainsIndependentRankCursors(t *testing.T) {
 func TestHandleRejectsMixedClearBarrierAndMarksStale(t *testing.T) {
 	svc := New(nil, nil)
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
-	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
+	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 
-	result := svc.Handle(testMessage(t, "engine-a", 11, 0, []interface{}{
+	result := handle(svc, testMessage(t, "engine-a", 11, 0, []interface{}{
 		[]interface{}{"AllBlocksCleared"},
 		storedEvent(101, nil),
 	}))
@@ -96,6 +96,12 @@ func TestHandleRejectsMixedClearBarrierAndMarksStale(t *testing.T) {
 		t.Fatalf("mixed clear barrier result=%+v, want drop with error", result)
 	}
 	assertCursor(t, svc, key, cursor.StateStale, 10)
+}
+
+// handle 以 leader 身份调用 Service.Handle。isLeader 目前不改变 Layer C/D 行为
+// （二者只操作本地内存状态），待 Layer E Redis Sink 落地后再补非 leader 用例。
+func handle(svc *Service, msg events.KafkaKVEventMessage) events.Result {
+	return svc.Handle(msg, true)
 }
 
 func testMessage(t *testing.T, instance string, sequence uint64, rank int, batchEvents []interface{}) events.KafkaKVEventMessage {

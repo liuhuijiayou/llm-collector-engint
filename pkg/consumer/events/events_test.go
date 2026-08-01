@@ -36,3 +36,19 @@ func TestDecodeMessageRoundTrip(t *testing.T) {
 		t.Fatal("invalid msgpack accepted")
 	}
 }
+
+func TestRouteOf(t *testing.T) {
+	for _, tc := range []struct {
+		topic string
+		want  string
+	}{
+		{topic: "", want: TypeKV},
+		{topic: TypeKV, want: TypeKV},
+		{topic: TypeMetrics, want: TypeMetrics},
+		{topic: "unexpected", want: TypeKV},
+	} {
+		if got := RouteOf(KafkaKVEventMessage{Topic: []byte(tc.topic)}); got != tc.want {
+			t.Fatalf("RouteOf(%q) = %q, want %q", tc.topic, got, tc.want)
+		}
+	}
+}

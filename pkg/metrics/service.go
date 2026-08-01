@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 )
@@ -15,7 +16,11 @@ func New(redis *redis.Client, discovery *discovery.Discovery) *Service {
 	return &Service{redis: redis, discovery: discovery}
 }
 
-// metrics 事件暂不处理，Handle 先注释掉；Service 本身仍供 gRPC/HTTP API 使用。
-// func (svc *Service) Handle(events.MetricsEvent) events.Result {
-// 	return events.Result{Disposition: events.Ack}
-// }
+// Handle processes an engine metrics event. msg is the Layer A transport
+// envelope; its Payload carries the metrics values. isLeader indicates whether
+// this pod currently holds the leader lease.
+//
+// metrics 事件暂无生产端产出，这里保留空实现以维持 consumer 的路由结构完整。
+func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
+	return events.Result{Disposition: events.Ack}
+}
