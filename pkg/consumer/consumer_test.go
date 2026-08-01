@@ -8,7 +8,21 @@ import (
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
+	"github.com/vmihailenco/msgpack/v5"
 )
+
+func mustEncode(t *testing.T, msg events.KafkaKVEventMessage) []byte {
+	t.Helper()
+	value, err := msgpack.Marshal(msg)
+	if err != nil {
+		t.Fatalf("encode transport envelope: %v", err)
+	}
+	return value
+}
+
+func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
+	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
+}
 
 func TestClaimDispatchesSynchronously(t *testing.T) {
 	started := make(chan struct{})
@@ -38,13 +52,14 @@ func TestClaimDropsHandlerPanic(t *testing.T) {
 }
 
 func TestDispatchDropsInvalidEvents(t *testing.T) {
-	c := &Consumer{}
-	for _, value := range [][]byte{
-		[]byte("{"),
-		[]byte(`{"type":"unknown"}`),
+	c := &Consumer{stop: make(chan struct{})}
+	for name, value := range map[string][]byte{
+		"malformed msgpack":     {0xc1},
+		"missing instance_name": mustEncode(t, events.KafkaKVEventMessage{Payload: []byte("batch")}),
+		"empty payload":         mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1"}),
 	} {
 		if err := c.Dispatch(value); err == nil {
-			t.Fatalf("Dispatch(%q) expected error", value)
+			t.Fatalf("Dispatch(%s) expected error", name)
 		}
 	}
 }
@@ -53,22 +68,103 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 	leader := false
 	var got []bool
 	c := &Consumer{
+		stop:     make(chan struct{}),
 		isLeader: func() bool { return leader },
-		handleKV: func(_ events.KVEvent, isLeader bool) {
+		handleKV: func(_ events.KafkaKVEventMessage, isLeader bool) events.Result {
 			got = append(got, isLeader)
+			return events.Result{Disposition: events.Ack}
 		},
-		handleMetrics: func(_ events.MetricsEvent, isLeader bool) {
+		handleMetrics: func(_ events.KafkaKVEventMessage, isLeader bool) events.Result {
 			got = append(got, isLeader)
+			return events.Result{Disposition: events.Ack}
 		},
 	}
-	kv := c.prepare([]byte(`{"type":"kv","kv":{"model":"model","instance_id":"engine"}}`))
-	metrics := c.prepare([]byte(`{"type":"metrics","metrics":{"instance_id":"engine"}}`))
+	kv := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeKV), Payload: []byte("batch")}))
+	metrics := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeMetrics), Payload: []byte("batch")}))
+	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeMetrics {
+		t.Fatalf("routes = %q, %q", kv.typeName, metrics.typeName)
+	}
 	leader = true
 	kv.handle()
 	leader = false
 	metrics.handle()
 	if len(got) != 2 || !got[0] || got[1] {
 		t.Fatalf("handler leader states = %v", got)
+	}
+}
+
+func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} }}
+	p := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}))
+	if p.dropErr != nil || p.typeName != events.TypeKV {
+		t.Fatalf("prepare = %q, %v", p.typeName, p.dropErr)
+	}
+}
+
+func TestDispatchRetriesThenAcks(t *testing.T) {
+	attempts := 0
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			attempts++
+			if attempts < 3 {
+				return events.Result{Disposition: events.Retry, Err: errors.New("transient")}
+			}
+			return events.Result{Disposition: events.Ack}
+		}}
+	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	if err := c.Dispatch(value); err != nil {
+		t.Fatalf("Dispatch after retries = %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("handler attempts = %d, want 3", attempts)
+	}
+}
+
+func TestDispatchGivesUpAfterMaxAttempts(t *testing.T) {
+	attempts := 0
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			attempts++
+			return events.Result{Disposition: events.Retry, Err: errors.New("permanent")}
+		}}
+	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	if err := c.Dispatch(value); err == nil {
+		t.Fatal("Dispatch did not report exhausted retries")
+	}
+	if attempts != retryMaxAttempts {
+		t.Fatalf("handler attempts = %d, want %d", attempts, retryMaxAttempts)
+	}
+}
+
+func TestDispatchAbortsRetryOnShutdown(t *testing.T) {
+	stop := make(chan struct{})
+	c := &Consumer{stop: stop, isLeader: func() bool { return false },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			return events.Result{Disposition: events.Retry, Err: errors.New("transient")}
+		}}
+	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	result := make(chan error, 1)
+	go func() { result <- c.Dispatch(value) }()
+	close(stop)
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("Dispatch did not report aborted retry")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Dispatch did not abort on shutdown")
+	}
+}
+
+func TestDispatchRejectsInvalidDisposition(t *testing.T) {
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			return events.Result{Disposition: events.Disposition(99)}
+		}}
+	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	if err := c.Dispatch(value); err == nil {
+		t.Fatal("Dispatch accepted invalid disposition")
 	}
 }
 
@@ -97,7 +193,6 @@ func (c *blockingConsumer) Start() {
 	close(c.started)
 	<-c.stop
 }
-
 func (*blockingConsumer) AddConsumeErrorHandler(fwkafka.ConsumeErrorHandler) {}
 func (c *blockingConsumer) Close() error {
 	close(c.stop)
@@ -139,8 +234,4 @@ func TestConsumerCloseHonorsContext(t *testing.T) {
 	if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Close error = %v", err)
 	}
-}
-
-func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
-	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{})}
 }
