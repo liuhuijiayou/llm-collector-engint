@@ -3,10 +3,13 @@ package consumer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -20,6 +23,15 @@ func mustEncode(t *testing.T, msg events.KafkaKVEventMessage) []byte {
 	return value
 }
 
+func mustEncodeValue(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := msgpack.Marshal(value)
+	if err != nil {
+		t.Fatalf("encode value: %v", err)
+	}
+	return encoded
+}
+
 func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
 	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 }
@@ -28,13 +40,13 @@ func TestClaimDispatchesSynchronously(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan struct{})
-	c := claim{dispatch: func([]byte) error {
+	c := claim{dispatch: func([]byte) (bool, error) {
 		close(started)
 		<-release
-		return nil
-	}}
+		return true, nil
+	}, mark: func(fwkafka.MessageContext, fwkafka.KSConsumerSession) {}}
 	go func() {
-		c.Consume(nil, fwkafka.MessageContext{})
+		c.Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
 		close(done)
 	}()
 	<-started
@@ -48,7 +60,68 @@ func TestClaimDispatchesSynchronously(t *testing.T) {
 }
 
 func TestClaimDropsHandlerPanic(t *testing.T) {
-	claim{dispatch: func([]byte) error { panic("failed") }}.Consume(nil, fwkafka.MessageContext{})
+	claim{dispatch: func([]byte) (bool, error) { panic("failed") }}.Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
+}
+
+func TestClaimMarksOnlyCommittableEvents(t *testing.T) {
+	marks := 0
+	mark := func(fwkafka.MessageContext, fwkafka.KSConsumerSession) { marks++ }
+	claim{dispatch: func([]byte) (bool, error) { return true, nil }, mark: mark}.
+		Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
+	claim{dispatch: func([]byte) (bool, error) { return false, errors.New("retry aborted") }, mark: mark}.
+		Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
+	if marks != 1 {
+		t.Fatalf("offset marks = %d, want 1", marks)
+	}
+}
+
+func TestClaimCompletesPartitionOnlyAfterSuccessfulDispatchAndMark(t *testing.T) {
+	var order []string
+	c := claim{
+		begin: func(partition int32) {
+			order = append(order, "begin")
+		},
+		dispatch: func([]byte) (bool, error) {
+			order = append(order, "dispatch")
+			return true, nil
+		},
+		mark: func(fwkafka.MessageContext, fwkafka.KSConsumerSession) {
+			order = append(order, "mark")
+		},
+		complete: func(partition int32, messageTime time.Time) {
+			order = append(order, "complete")
+		},
+	}
+	c.Consume(nil, fwkafka.MessageContext{Partition: 2}, fwkafka.KSConsumerSession{})
+	if got := fmt.Sprint(order); got != "[begin dispatch mark complete]" {
+		t.Fatalf("callback order = %s", got)
+	}
+
+	completed := false
+	claim{
+		begin:    func(int32) {},
+		dispatch: func([]byte) (bool, error) { return false, errors.New("retry") },
+		complete: func(int32, time.Time) { completed = true },
+	}.Consume(nil, fwkafka.MessageContext{Partition: 2}, fwkafka.KSConsumerSession{})
+	if completed {
+		t.Fatal("uncommittable message advanced partition progress")
+	}
+}
+
+func TestConsumerTracksProgressPerPartition(t *testing.T) {
+	c := &Consumer{expectedPartitions: 4, partitionProgress: make(map[int32]kvrecover.PartitionProgress)}
+	c.beginPartition(1)
+	if state := c.ProgressSnapshot().Partitions[1]; !state.InFlight || !state.Seen {
+		t.Fatalf("partition 1 begin state = %+v", state)
+	}
+	c.completePartition(1, time.Unix(100, 0))
+	state := c.ProgressSnapshot().Partitions[1]
+	if state.InFlight || state.MessageTime != time.Unix(100, 0) || state.CompletedAt.IsZero() {
+		t.Fatalf("partition 1 completed state = %+v", state)
+	}
+	if _, exists := c.ProgressSnapshot().Partitions[0]; exists {
+		t.Fatal("partition 1 progress leaked into partition 0")
+	}
 }
 
 func TestDispatchDropsInvalidEvents(t *testing.T) {
@@ -57,6 +130,15 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 		"malformed msgpack":     {0xc1},
 		"missing instance_name": mustEncode(t, events.KafkaKVEventMessage{Payload: []byte("batch")}),
 		"empty payload":         mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1"}),
+		"typed kv missing instance_name": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": events.KafkaKVEventMessage{Payload: []byte("batch")},
+		}),
+		"typed kv empty payload": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": events.KafkaKVEventMessage{InstanceName: "engine-1"},
+		}),
+		"typed metrics missing instance_name": mustEncodeValue(t, map[string]any{
+			"type": events.TypeEngineMetrics, "event": map[string]any{"status": "ok"},
+		}),
 	} {
 		if err := c.Dispatch(value); err == nil {
 			t.Fatalf("Dispatch(%s) expected error", name)
@@ -102,9 +184,41 @@ func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
 	}
 }
 
+func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
+	c := &Consumer{
+		stop:          make(chan struct{}),
+		isLeader:      func() bool { return true },
+		handleKV:      func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+		handleMetrics: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+	}
+	kv := c.prepare(mustEncodeValue(t, map[string]any{
+		"type": events.TypeKV,
+		"event": events.KafkaKVEventMessage{
+			InstanceName: "engine-1",
+			Topic:        []byte("kv-events"),
+			Payload:      []byte("batch"),
+		},
+	}))
+	metrics := c.prepare(mustEncodeValue(t, map[string]any{
+		"type": events.TypeEngineMetrics,
+		"event": map[string]any{
+			"instance_name": "engine-1",
+			"observed_at":   "2026-08-03T00:00:00Z",
+			"status":        "ok",
+			"metrics":       map[string]any{},
+		},
+	}))
+	if kv.dropErr != nil || kv.typeName != events.TypeKV {
+		t.Fatalf("typed kv prepare = %q, %v", kv.typeName, kv.dropErr)
+	}
+	if metrics.dropErr != nil || metrics.typeName != events.TypeMetrics {
+		t.Fatalf("typed metrics prepare = %q, %v", metrics.typeName, metrics.dropErr)
+	}
+}
+
 func TestDispatchRetriesThenAcks(t *testing.T) {
 	attempts := 0
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return true },
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
 			attempts++
 			if attempts < 3 {
@@ -121,19 +235,44 @@ func TestDispatchRetriesThenAcks(t *testing.T) {
 	}
 }
 
-func TestDispatchGivesUpAfterMaxAttempts(t *testing.T) {
+func TestDispatchDoesNotMarkAfterLeaseLostDuringHandler(t *testing.T) {
+	leader := true
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return leader },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			leader = false
+			return events.Result{Disposition: events.Ack}
+		}}
+	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	shouldMark, err := c.dispatch(value)
+	if !errors.Is(err, kvcache.ErrLeaderLeaseLost) {
+		t.Fatalf("dispatch error=%v, want ErrLeaderLeaseLost", err)
+	}
+	if shouldMark {
+		t.Fatal("offset became committable after leader lease was lost")
+	}
+}
+
+func TestDispatchRetriesUntilShutdownWithoutMarking(t *testing.T) {
 	attempts := 0
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+	stop := make(chan struct{})
+	c := &Consumer{stop: stop, isLeader: func() bool { return false },
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
 			attempts++
+			if attempts == 3 {
+				close(stop)
+			}
 			return events.Result{Disposition: events.Retry, Err: errors.New("permanent")}
 		}}
 	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
-	if err := c.Dispatch(value); err == nil {
-		t.Fatal("Dispatch did not report exhausted retries")
+	shouldMark, err := c.dispatch(value)
+	if err == nil {
+		t.Fatal("dispatch did not report shutdown")
 	}
-	if attempts != retryMaxAttempts {
-		t.Fatalf("handler attempts = %d, want %d", attempts, retryMaxAttempts)
+	if shouldMark {
+		t.Fatal("Retry was marked committable")
+	}
+	if attempts != 3 {
+		t.Fatalf("handler attempts = %d, want 3", attempts)
 	}
 }
 

@@ -53,6 +53,78 @@ func TestWaitForServing(t *testing.T) {
 	}
 }
 
+func TestWaitForRecoveryReady(t *testing.T) {
+	newChannels := func() (chan error, chan struct{}, chan error, chan error, chan error, chan error) {
+		return make(chan error, 1), make(chan struct{}, 1), make(chan error, 1),
+			make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	}
+
+	t.Run("catch-up complete", func(t *testing.T) {
+		catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone := newChannels()
+		catchUp <- nil
+		gotKESSDone, gotElectorDone, err := waitForRecoveryReady(
+			context.Background(), catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone)
+		if err != nil || gotKESSDone || gotElectorDone {
+			t.Fatalf("waitForRecoveryReady() = %v, %v, %v", gotKESSDone, gotElectorDone, err)
+		}
+	})
+
+	t.Run("catch-up failure", func(t *testing.T) {
+		catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone := newChannels()
+		want := errors.New("catch-up failed")
+		catchUp <- want
+		_, _, err := waitForRecoveryReady(
+			context.Background(), catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone)
+		if !errors.Is(err, want) {
+			t.Fatalf("catch-up error = %v, want %v", err, want)
+		}
+	})
+
+	t.Run("leader lost", func(t *testing.T) {
+		catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone := newChannels()
+		leaderLost <- struct{}{}
+		_, _, err := waitForRecoveryReady(
+			context.Background(), catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone)
+		if err == nil || !strings.Contains(err.Error(), "leader lease lost") {
+			t.Fatalf("leader loss error = %v", err)
+		}
+	})
+
+	t.Run("component failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			signal          func(httpDone, consumerDone, kessDone, electorDone chan error)
+			wantKESSDone    bool
+			wantElectorDone bool
+		}{
+			{"HTTP", func(httpDone, _, _, _ chan error) { httpDone <- errors.New("failed") }, false, false},
+			{"Kafka", func(_, consumerDone, _, _ chan error) { consumerDone <- errors.New("failed") }, false, false},
+			{"KESS", func(_, _, kessDone, _ chan error) { kessDone <- errors.New("failed") }, true, false},
+			{"elector", func(_, _, _, electorDone chan error) { electorDone <- errors.New("failed") }, false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone := newChannels()
+				tc.signal(httpDone, consumerDone, kessDone, electorDone)
+				gotKESSDone, gotElectorDone, err := waitForRecoveryReady(
+					context.Background(), catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone)
+				if err == nil || gotKESSDone != tc.wantKESSDone || gotElectorDone != tc.wantElectorDone {
+					t.Fatalf("component failure = %v, %v, %v", gotKESSDone, gotElectorDone, err)
+				}
+			})
+		}
+	})
+
+	t.Run("context canceled", func(t *testing.T) {
+		catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone := newChannels()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := waitForRecoveryReady(ctx, catchUp, leaderLost, httpDone, consumerDone, kessDone, electorDone)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation error = %v", err)
+		}
+	})
+}
+
 func TestShutdownKESSFinalUnregisterWinsStartupRace(t *testing.T) {
 	startDone := make(chan error, 1)
 	stopped := make(chan struct{})
@@ -121,20 +193,19 @@ func TestLogFilename(t *testing.T) {
 }
 
 func TestConsumerGroup(t *testing.T) {
-	group, err := consumerGroup("Lucario", "HB1AZ1", "PROD", "lucario-zone-0")
-	if err != nil || group != "lucario-hb1az1-prod-0" {
+	group, err := consumerGroup("Lucario", "HB1AZ1", "PROD")
+	if err != nil || group != "lucario-hb1az1-prod-kv-leader" {
 		t.Fatalf("consumerGroup() = %q, %v", group, err)
 	}
 	for _, test := range []struct {
-		values  [4]string
+		values  [3]string
 		wantErr string
 	}{
-		{[4]string{"", "", "", "lucario-0"}, "KWS_SERVICE_NAME is required"},
-		{[4]string{"lucario", "", "", "lucario-0"}, "KWS_SERVICE_PAZ is required"},
-		{[4]string{"lucario", "HB1AZ1", "", "lucario-0"}, "KWS_SERVICE_STAGE is required"},
-		{[4]string{"lucario", "HB1AZ1", "PROD", "lucario-"}, "MY_POD_NAME must have a non-empty final segment"},
+		{[3]string{"", "", ""}, "KWS_SERVICE_NAME is required"},
+		{[3]string{"lucario", "", ""}, "KWS_SERVICE_PAZ is required"},
+		{[3]string{"lucario", "HB1AZ1", ""}, "KWS_SERVICE_STAGE is required"},
 	} {
-		if _, err := consumerGroup(test.values[0], test.values[1], test.values[2], test.values[3]); err == nil || err.Error() != test.wantErr {
+		if _, err := consumerGroup(test.values[0], test.values[1], test.values[2]); err == nil || err.Error() != test.wantErr {
 			t.Fatalf("consumerGroup(%q) error = %v, want %q", test.values, err, test.wantErr)
 		}
 	}

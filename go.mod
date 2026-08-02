@@ -17,6 +17,7 @@ require (
 require (
 	git.corp.kuaishou.com/infra/ks-go-kafka v1.30.1 // indirect
 	git.corp.kuaishou.com/infra/perflog v1.10.7 // indirect
+	github.com/alicebob/miniredis/v2 v2.38.0 // indirect
 	github.com/aviddiviner/go-murmur v0.0.0-20150519214947-b9740d71e571 // indirect
 	github.com/bytedance/sonic v1.14.0 // indirect
 	github.com/bytedance/sonic/loader v0.3.0 // indirect
@@ -93,6 +94,7 @@ require (
 	github.com/ugorji/go/codec v1.3.0 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
+	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/mock v0.5.0 // indirect
 	golang.org/x/arch v0.20.0 // indirect
 	golang.org/x/crypto v0.50.0 // indirect

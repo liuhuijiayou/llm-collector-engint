@@ -20,7 +20,8 @@ func New(redis *redis.Client, discovery *discovery.Discovery) *Service {
 // envelope; its Payload carries the metrics values. isLeader indicates whether
 // this pod currently holds the leader lease.
 //
-// metrics 事件暂无生产端产出，这里保留空实现以维持 consumer 的路由结构完整。
+// collector 可以生产 engine_metrics typed envelope；Layer A 会把其 event 原始
+// msgpack 放入 msg.Payload。领域解析与存储尚未实现，因此这里暂时直接 Ack。
 func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
 	return events.Result{Disposition: events.Ack}
 }

@@ -37,6 +37,87 @@ func TestDecodeMessageRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDecodeCollectorTypedKVEnvelope(t *testing.T) {
+	want := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv-events"), Sequence: 42, Payload: []byte("raw-batch")}
+	encoded, err := msgpack.Marshal(map[string]any{"type": TypeKV, "event": want})
+	if err != nil {
+		t.Fatalf("encode typed kv envelope: %v", err)
+	}
+	got, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatalf("decode typed kv envelope: %v", err)
+	}
+	if got.InstanceName != want.InstanceName || got.Sequence != want.Sequence ||
+		string(got.Topic) != string(want.Topic) || string(got.Payload) != string(want.Payload) {
+		t.Fatalf("typed kv mismatch: got %+v want %+v", got, want)
+	}
+	if got := RouteOf(got); got != TypeKV {
+		t.Fatalf("typed kv route = %q, want %q", got, TypeKV)
+	}
+}
+
+func TestDecodeCollectorTypedEngineMetricsEnvelope(t *testing.T) {
+	event := map[string]any{
+		"instance_name": "engine-1",
+		"observed_at":   "2026-08-03T00:00:00Z",
+		"status":        "ok",
+		"metrics":       map[string]any{},
+	}
+	encoded, err := msgpack.Marshal(map[string]any{"type": TypeEngineMetrics, "event": event})
+	if err != nil {
+		t.Fatalf("encode typed metrics envelope: %v", err)
+	}
+	got, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatalf("decode typed metrics envelope: %v", err)
+	}
+	if got.InstanceName != "engine-1" || len(got.Payload) == 0 {
+		t.Fatalf("typed metrics message = %+v", got)
+	}
+	if got := RouteOf(got); got != TypeMetrics {
+		t.Fatalf("typed metrics route = %q, want %q", got, TypeMetrics)
+	}
+}
+
+func TestDecodeTypedEnvelopeRejectsInvalidShape(t *testing.T) {
+	for name, envelope := range map[string]any{
+		"missing type":            map[string]any{"event": map[string]any{"instance_name": "engine-1"}},
+		"missing event":           map[string]any{"type": TypeKV},
+		"unknown type":            map[string]any{"type": "unknown", "event": map[string]any{}},
+		"malformed kv event":      map[string]any{"type": TypeKV, "event": "not-an-object"},
+		"malformed metrics event": map[string]any{"type": TypeEngineMetrics, "event": "not-an-object"},
+	} {
+		encoded, err := msgpack.Marshal(envelope)
+		if err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
+		if _, err := DecodeMessage(encoded); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+func TestTypedEnvelopeTypeOverridesZMQTopic(t *testing.T) {
+	encoded, err := msgpack.Marshal(map[string]any{
+		"type": TypeKV,
+		"event": KafkaKVEventMessage{
+			InstanceName: "engine-1",
+			Topic:        []byte(TypeMetrics),
+			Payload:      []byte("batch"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := RouteOf(msg); got != TypeKV {
+		t.Fatalf("typed envelope route = %q, want %q", got, TypeKV)
+	}
+}
+
 func TestRouteOf(t *testing.T) {
 	for _, tc := range []struct {
 		topic string

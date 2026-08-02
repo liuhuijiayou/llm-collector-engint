@@ -64,6 +64,7 @@ lucario
 ## 文档
 
 - [架构与运行模型](docs/architecture.md)
+- [HTML 版总体架构](docs/architecture.html)
 - [Kafka 事件契约](docs/kafka-events.md)
 - [当前存储状态](docs/storage.md)
 - [当前 gRPC 与 HTTP 接口](docs/api.md)
