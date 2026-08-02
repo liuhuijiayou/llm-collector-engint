@@ -23,6 +23,15 @@ func mustEncode(t *testing.T, msg events.KafkaKVEventMessage) []byte {
 	return value
 }
 
+func mustEncodeValue(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := msgpack.Marshal(value)
+	if err != nil {
+		t.Fatalf("encode value: %v", err)
+	}
+	return encoded
+}
+
 func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
 	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 }
@@ -121,6 +130,15 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 		"malformed msgpack":     {0xc1},
 		"missing instance_name": mustEncode(t, events.KafkaKVEventMessage{Payload: []byte("batch")}),
 		"empty payload":         mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1"}),
+		"typed kv missing instance_name": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": events.KafkaKVEventMessage{Payload: []byte("batch")},
+		}),
+		"typed kv empty payload": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": events.KafkaKVEventMessage{InstanceName: "engine-1"},
+		}),
+		"typed metrics missing instance_name": mustEncodeValue(t, map[string]any{
+			"type": events.TypeEngineMetrics, "event": map[string]any{"status": "ok"},
+		}),
 	} {
 		if err := c.Dispatch(value); err == nil {
 			t.Fatalf("Dispatch(%s) expected error", name)
@@ -163,6 +181,38 @@ func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
 	p := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}))
 	if p.dropErr != nil || p.typeName != events.TypeKV {
 		t.Fatalf("prepare = %q, %v", p.typeName, p.dropErr)
+	}
+}
+
+func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
+	c := &Consumer{
+		stop:          make(chan struct{}),
+		isLeader:      func() bool { return true },
+		handleKV:      func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+		handleMetrics: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+	}
+	kv := c.prepare(mustEncodeValue(t, map[string]any{
+		"type": events.TypeKV,
+		"event": events.KafkaKVEventMessage{
+			InstanceName: "engine-1",
+			Topic:        []byte("kv-events"),
+			Payload:      []byte("batch"),
+		},
+	}))
+	metrics := c.prepare(mustEncodeValue(t, map[string]any{
+		"type": events.TypeEngineMetrics,
+		"event": map[string]any{
+			"instance_name": "engine-1",
+			"observed_at":   "2026-08-03T00:00:00Z",
+			"status":        "ok",
+			"metrics":       map[string]any{},
+		},
+	}))
+	if kv.dropErr != nil || kv.typeName != events.TypeKV {
+		t.Fatalf("typed kv prepare = %q, %v", kv.typeName, kv.dropErr)
+	}
+	if metrics.dropErr != nil || metrics.typeName != events.TypeMetrics {
+		t.Fatalf("typed metrics prepare = %q, %v", metrics.typeName, metrics.dropErr)
 	}
 }
 

@@ -4,9 +4,9 @@
 //
 // 消息分层：
 //
-//	Layer A（传输层，本包）：每条 Kafka record value 是 msgpack 编码的
-//	  KafkaKVEventMessage，由 collector 原样透传，标识生产实例与序号，并把领域负载
-//	  Payload 作为不透明字节携带。
+//	Layer A（传输层，本包）：collector 当前写入带 type/event 的 typed envelope；
+//	  历史消息可能是扁平 KafkaKVEventMessage。本包兼容两种格式，提取生产实例、
+//	  序号和不透明 Payload，并把 typed engine_metrics 事件路由到占位 Metrics handler。
 //	领域层（pkg/kvevent）：从 KafkaKVEventMessage.Payload 再解一层 msgpack，得到
 //	  SGLang 原生的 KVEventBatch = [ts, events, attn_dp_rank]。
 package events
@@ -20,9 +20,10 @@ import (
 const (
 	// TypeKV 标识 KV 缓存事件处理路由。
 	TypeKV = "kv"
-	// TypeMetrics 标识引擎指标事件处理路由。当前传输 topic 不产出该类事件，
-	// 路由分支预留以保持处理链路结构完整。
+	// TypeMetrics 标识 Lucario 内部的引擎指标处理路由。
 	TypeMetrics = "metrics"
+	// TypeEngineMetrics 是 collector typed envelope 中的引擎指标类型。
+	TypeEngineMetrics = "engine_metrics"
 )
 
 // Disposition 表示一条消息的处理结论，决定 consumer 是否推进、重试或丢弃。
@@ -54,15 +55,71 @@ type KafkaKVEventMessage struct {
 	Sequence uint64 `msgpack:"sequence"`
 	// Payload —— 原始 KV 事件载荷（不透明），SGLang 原生 MsgPack 编码的 KVEventBatch。
 	Payload []byte `msgpack:"payload"`
+
+	// route 只由 DecodeMessage 填充，不进入 wire format。typed envelope 的 type
+	// 优先于内层 ZMQ Topic；旧扁平消息继续通过 Topic 推断路由。
+	route string
 }
 
-// DecodeMessage 从 Kafka record value 解码 Layer A 传输信封。
+// typedEnvelope 是 collector 当前生产的 Kafka 外层信封。Event 保留原始
+// msgpack，使 KV 与 engine_metrics 可以在判别 Type 后分别解码。
+type typedEnvelope struct {
+	Type  string             `msgpack:"type"`
+	Event msgpack.RawMessage `msgpack:"event"`
+}
+
+type engineMetricsHeader struct {
+	InstanceName string `msgpack:"instance_name"`
+}
+
+// DecodeMessage 从 Kafka record value 解码 Layer A 传输信封。它优先识别
+// collector 当前的 {type,event} typed envelope，并兼容历史扁平 KV 消息。
 func DecodeMessage(value []byte) (KafkaKVEventMessage, error) {
-	var msg KafkaKVEventMessage
-	if err := msgpack.Unmarshal(value, &msg); err != nil {
+	var envelope typedEnvelope
+	if err := msgpack.Unmarshal(value, &envelope); err != nil {
 		return KafkaKVEventMessage{}, fmt.Errorf("decode transport envelope: %w", err)
 	}
+	if envelope.Type != "" || len(envelope.Event) > 0 {
+		return decodeTypedEnvelope(envelope)
+	}
+
+	var msg KafkaKVEventMessage
+	if err := msgpack.Unmarshal(value, &msg); err != nil {
+		return KafkaKVEventMessage{}, fmt.Errorf("decode legacy transport message: %w", err)
+	}
 	return msg, nil
+}
+
+func decodeTypedEnvelope(envelope typedEnvelope) (KafkaKVEventMessage, error) {
+	if envelope.Type == "" {
+		return KafkaKVEventMessage{}, fmt.Errorf("typed transport envelope missing type")
+	}
+	if len(envelope.Event) == 0 {
+		return KafkaKVEventMessage{}, fmt.Errorf("typed transport envelope missing event")
+	}
+
+	switch envelope.Type {
+	case TypeKV:
+		var msg KafkaKVEventMessage
+		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
+			return KafkaKVEventMessage{}, fmt.Errorf("decode typed kv event: %w", err)
+		}
+		msg.route = TypeKV
+		return msg, nil
+	case TypeEngineMetrics:
+		var header engineMetricsHeader
+		if err := msgpack.Unmarshal(envelope.Event, &header); err != nil {
+			return KafkaKVEventMessage{}, fmt.Errorf("decode typed engine metrics event: %w", err)
+		}
+		return KafkaKVEventMessage{
+			InstanceName: header.InstanceName,
+			Topic:        []byte(TypeMetrics),
+			Payload:      append([]byte(nil), envelope.Event...),
+			route:        TypeMetrics,
+		}, nil
+	default:
+		return KafkaKVEventMessage{}, fmt.Errorf("unknown typed transport envelope type %q", envelope.Type)
+	}
 }
 
 // Validate 校验 Layer A 传输层不变量。Payload 的语义由 Layer B 校验，这里不做。
@@ -76,11 +133,13 @@ func (m KafkaKVEventMessage) Validate() error {
 	return nil
 }
 
-// RouteOf 依据 Layer A 传输信封的 ZMQ 主题过滤器判别处理路由。
-// 传输信封本身不带类型判别字段，Topic 是唯一可用的路由依据：空 Topic 与 "kv"
-// 都视为 KV 事件；"metrics" 预留给后续指标事件。未知 Topic 归为 KV，因为该
-// Kafka topic 当前只承载 KV 事件，未知值更可能是生产端新增的主题过滤器变体。
+// RouteOf 判别内部处理路由。collector typed envelope 的 type 优先；旧扁平
+// 消息没有外层类型，继续依据 ZMQ Topic 推断。空 Topic、"kv" 与未知 Topic
+// 都视为 KV；"metrics" 路由到占位 Metrics handler。
 func RouteOf(m KafkaKVEventMessage) string {
+	if m.route != "" {
+		return m.route
+	}
 	switch string(m.Topic) {
 	case TypeMetrics:
 		return TypeMetrics

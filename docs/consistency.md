@@ -14,7 +14,7 @@ Lucario 同时维护三份状态：
 
 | 状态 | 定位 | 主要用途 |
 | --- | --- | --- |
-| Kafka 事件流 | Source of Truth | 保存完整事件历史和 Consumer Group 提交位置 |
+| Kafka 事件流 | Lucario 的 Source of Truth | collector 生产并保存可重放事件历史和 Consumer Group 提交位置；原始事件来自推理引擎 ZMQ PUB |
 | Redis | 可恢复 snapshot | 保存节点、反向索引和每个 worker/rank 的 sequence cursor |
 | 进程内 Cache | 在线查询状态 | 为 `MatchPrefix` 提供低延迟查询 |
 

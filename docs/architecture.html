@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Lucario 总体架构与运行模型</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --text: #172033;
+      --muted: #5e6a7d;
+      --line: #dbe3ee;
+      --brand: #3858d6;
+      --brand-soft: #edf1ff;
+      --green: #16825d;
+      --green-soft: #e9f8f1;
+      --amber: #9a6500;
+      --amber-soft: #fff6df;
+      --red: #b23b3b;
+      --red-soft: #fff0f0;
+      --shadow: 0 12px 32px rgba(25, 42, 76, 0.08);
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.72 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    a { color: var(--brand); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      padding: 0.14em 0.38em;
+      border-radius: 5px;
+      background: var(--brand-soft);
+      color: #2944aa;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    .page {
+      display: grid;
+      grid-template-columns: 250px minmax(0, 960px);
+      gap: 28px;
+      width: min(1260px, calc(100% - 40px));
+      margin: 28px auto 64px;
+      align-items: start;
+    }
+    .toc {
+      position: sticky;
+      top: 24px;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .toc strong { display: block; margin-bottom: 10px; font-size: 14px; }
+    .toc a {
+      display: block;
+      padding: 5px 8px;
+      border-radius: 7px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .toc a:hover { background: var(--brand-soft); color: var(--brand); text-decoration: none; }
+    main { min-width: 0; }
+    .hero, section {
+      margin-bottom: 22px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: 42px 44px;
+      background: linear-gradient(135deg, #253c9f 0%, #4568e8 58%, #6287f5 100%);
+      color: #fff;
+    }
+    .hero::after {
+      position: absolute;
+      right: -70px;
+      bottom: -100px;
+      width: 300px;
+      height: 300px;
+      border: 48px solid rgba(255,255,255,.09);
+      border-radius: 50%;
+      content: "";
+    }
+    .hero h1 { margin: 0 0 10px; font-size: clamp(28px, 4vw, 42px); line-height: 1.2; }
+    .hero p { max-width: 720px; margin: 0; color: rgba(255,255,255,.86); font-size: 16px; }
+    .hero .meta { margin-top: 22px; font-size: 13px; }
+    section { padding: 30px 34px; scroll-margin-top: 20px; }
+    h2 { margin: 0 0 18px; font-size: 23px; line-height: 1.35; }
+    h3 { margin: 28px 0 10px; font-size: 17px; }
+    p { margin: 10px 0; }
+    ul, ol { padding-left: 22px; }
+    li + li { margin-top: 6px; }
+    .lead { color: var(--muted); font-size: 16px; }
+    .status-grid, .module-grid, .limits-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .status, .module, .limit {
+      padding: 15px 16px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface-soft);
+    }
+    .status strong, .module strong, .limit strong { display: block; margin-bottom: 4px; }
+    .status.done { border-color: #b8e3d1; background: var(--green-soft); }
+    .status.pending { border-color: #f0d79e; background: var(--amber-soft); }
+    .badge {
+      display: inline-block;
+      margin-right: 7px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      vertical-align: 1px;
+    }
+    .badge.done { background: #cceede; color: #0d6d4c; }
+    .badge.pending { background: #ffe8ad; color: #805200; }
+    .architecture {
+      display: grid;
+      grid-template-columns: 1fr 60px 1.35fr;
+      gap: 10px;
+      align-items: center;
+      margin: 22px 0;
+    }
+    .sources, .pipeline { display: grid; gap: 10px; }
+    .node, .layer {
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-soft);
+    }
+    .node strong, .layer strong { display: block; }
+    .arrow { color: var(--brand); text-align: center; font-size: 30px; font-weight: 700; }
+    .pipeline {
+      padding: 16px;
+      border: 2px solid #aab9f4;
+      border-radius: 14px;
+      background: var(--brand-soft);
+    }
+    .layer { display: grid; grid-template-columns: 34px 1fr; gap: 9px; align-items: center; background: #fff; }
+    .layer b {
+      display: grid;
+      width: 30px;
+      height: 30px;
+      place-items: center;
+      border-radius: 8px;
+      background: var(--brand);
+      color: #fff;
+    }
+    .flow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: stretch;
+      margin: 18px 0;
+    }
+    .flow-step {
+      flex: 1 1 125px;
+      min-width: 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      text-align: center;
+    }
+    .flow-step span { display: block; color: var(--muted); font-size: 12px; }
+    .flow-arrow { align-self: center; color: var(--brand); font-weight: 700; }
+    .callout {
+      margin: 18px 0;
+      padding: 15px 17px;
+      border-left: 4px solid var(--brand);
+      border-radius: 8px;
+      background: var(--brand-soft);
+    }
+    .callout.warning { border-left-color: var(--amber); background: var(--amber-soft); }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: var(--surface-soft); color: var(--muted); font-weight: 700; }
+    tr:last-child td { border-bottom: 0; }
+    .timeline { position: relative; margin: 18px 0 0 11px; padding-left: 28px; border-left: 2px solid #b7c4ef; }
+    .timeline li { position: relative; margin: 0 0 17px; padding-left: 2px; }
+    .timeline li::before {
+      position: absolute;
+      left: -36px;
+      top: 5px;
+      width: 12px;
+      height: 12px;
+      border: 3px solid var(--surface);
+      border-radius: 50%;
+      background: var(--brand);
+      box-shadow: 0 0 0 2px #b7c4ef;
+      content: "";
+    }
+    .docs { display: flex; flex-wrap: wrap; gap: 9px; }
+    .docs a { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+    footer { padding: 10px 4px; color: var(--muted); text-align: center; font-size: 12px; }
+
+    @media (max-width: 900px) {
+      .page { grid-template-columns: 1fr; width: min(100% - 24px, 960px); margin-top: 12px; }
+      .toc { position: static; }
+      .toc nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .architecture { grid-template-columns: 1fr; }
+      .arrow { transform: rotate(90deg); }
+    }
+    @media (max-width: 620px) {
+      .hero { padding: 30px 24px; }
+      section { padding: 24px 20px; }
+      .status-grid, .module-grid, .limits-grid { grid-template-columns: 1fr; }
+      .toc nav { grid-template-columns: 1fr; }
+      .flow-arrow { display: none; }
+    }
+    @media print {
+      body { background: #fff; }
+      .page { display: block; width: 100%; margin: 0; }
+      .toc { display: none; }
+      .hero, section { break-inside: avoid; box-shadow: none; }
+      .hero { background: #3858d6 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <aside class="toc" aria-label="文档目录">
+      <strong>文档目录</strong>
+      <nav>
+        <a href="#scope">1. 定位与边界</a>
+        <a href="#topology">2. 总体拓扑</a>
+        <a href="#layers">3. 六层链路</a>
+        <a href="#consistency">4. 一致性模型</a>
+        <a href="#redis">5. Redis 模型</a>
+        <a href="#lifecycle">6. 生命周期</a>
+        <a href="#modules">7. 模块职责</a>
+        <a href="#config">8. 运行配置</a>
+        <a href="#limits">9. 当前限制</a>
+        <a href="#references">10. 专题文档</a>
+      </nav>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <h1>Lucario 总体架构</h1>
+        <p>从 llm-engine-collector 生产的 Kafka 消息间接消费引擎 KV Cache 事件，构建实时索引与 Redis 恢复快照。</p>
+        <div class="meta">基于 Lucario 与 llm-engine-collector 当前代码 · 更新日期：2026-08-03</div>
+      </header>
+
+      <section id="scope">
+        <h2>1. 系统定位与当前边界</h2>
+        <p class="lead">Lucario 不直接连接推理引擎。SGLang 先通过 ZMQ PUB 产生 KV Cache 事件，<code>llm-engine-collector</code> 通过 ZMQ SUB 首次消费、补充实例元数据并生产到 Kafka，Lucario 再从 Kafka 间接消费所需事件。</p>
+        <div class="callout"><strong>数据角色：</strong>推理引擎是原始事件生产者，collector 是 Kafka Producer；对 Lucario 而言，Kafka 是可重放的持久化输入和恢复事实源。Redis 仅是 Lucario 自用 snapshot，在线查询只读取进程内索引。</div>
+        <div class="status-grid">
+          <div class="status done"><strong><span class="badge done">已实现</span>KV Cache A→F</strong>解码、序列校验、内存索引、Redis Sink、恢复与 Kafka 追平已接入主流程，并兼容 collector typed envelope 与历史扁平 KV。</div>
+          <div class="status done"><strong><span class="badge done">已实现</span>Discovery</strong>监听多个 Kubernetes 集群，维护当前推理实例列表。</div>
+          <div class="status pending"><strong><span class="badge pending">未暴露</span>业务查询 API</strong><code>MatchPrefix</code> 已在包内实现，但 HTTP `/v1` 与 gRPC RPC 尚未实现。</div>
+          <div class="status pending"><strong><span class="badge pending">占位</span>Metrics</strong>collector 可生产 engine_metrics；Lucario 已能识别和路由，但领域 handler 仍为空实现。</div>
+        </div>
+      </section>
+
+      <section id="topology">
+        <h2>2. 总体拓扑</h2>
+        <div class="architecture" role="img" aria-label="Lucario 总体架构图">
+          <div class="sources">
+            <div class="node"><strong>1 · SGLang ZMQ PUB</strong><code>[topic, sequence, payload]</code></div>
+            <div class="node"><strong>2 · llm-engine-collector</strong>ZMQ SUB 首次消费；附加 instance_name；不解码 payload</div>
+            <div class="node"><strong>3 · Kafka</strong>collector 以 instance_name 为 key 生产消息</div>
+            <div class="node"><strong>Kubernetes API</strong>Lucario 本地 Discovery 实例列表</div>
+            <div class="node"><strong>Redis</strong>leader lease 与恢复 snapshot</div>
+          </div>
+          <div class="arrow" aria-hidden="true">→</div>
+          <div class="pipeline">
+            <div class="layer"><b>A</b><div><strong>Kafka Ingress</strong>信封解码、路由、提交控制</div></div>
+            <div class="layer"><b>B</b><div><strong>Decode &amp; Normalize</strong>解析 KVEventBatch</div></div>
+            <div class="layer"><b>C</b><div><strong>Sequence Cursor</strong>去重、gap、stale、barrier</div></div>
+            <div class="layer"><b>D</b><div><strong>In-memory Index</strong>PrefixHash 正反向索引</div></div>
+            <div class="layer"><b>E</b><div><strong>Redis Sink</strong>同步幂等持久化</div></div>
+            <div class="layer"><b>F</b><div><strong>Recovery &amp; Ready</strong>恢复、追平与服务门控</div></div>
+          </div>
+        </div>
+        <p>collector 按 <code>(InstanceName, DPRank)</code> 建立 ZMQ SUB，只解析三帧边界和 8 字节大端序 sequence，原样透传 SGLang msgpack payload；实例退出、重启、配置变化或消息超限时可合成 <code>AllBlocksCleared</code>。</p>
+        <p>只有取得 <code>lucario:leader</code> lease 的进程才会恢复 snapshot、启动 Kafka Consumer 并最终对外激活。Consumer group 为 <code>${KWS_SERVICE_NAME}-${KWS_SERVICE_PAZ}-${KWS_SERVICE_STAGE}-kv-leader</code> 的小写形式，不包含 Pod 名。</p>
+        <div class="callout warning">等待选主、snapshot 恢复和 Kafka catch-up 期间，HTTP listener 虽已建立，但 <code>/healthz</code> 返回 503，其他 HTTP 请求和 gRPC unary 请求由 active gate 拒绝。</div>
+      </section>
+
+      <section id="layers">
+        <h2>3. KV Cache 六层链路</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>层</th><th>主要包</th><th>职责</th></tr></thead>
+            <tbody>
+              <tr><td>A · Kafka Ingress</td><td><code>pkg/consumer</code></td><td>从 collector 写入的 Kafka topic 拉取 record，解码信封，依据透传的 ZMQ Topic 路由，并控制重试与 offset 提交。</td></tr>
+              <tr><td>B · Decode</td><td><code>pkg/kvevent</code></td><td>从 Payload 解码 SGLang 原生 <code>KVEventBatch</code>。</td></tr>
+              <tr><td>C · Cursor</td><td><code>pkg/cursor</code></td><td>按 instance/rank 判断连续性、重复、gap、stale 与 clear barrier。</td></tr>
+              <tr><td>D · Memory</td><td><code>pkg/kvcache</code></td><td>原子维护 PrefixHash 节点和 worker 反向索引，提供最长连续前缀匹配。</td></tr>
+              <tr><td>E · Redis</td><td><code>pkg/kvsink</code></td><td>将 staged delta 同步、幂等写入 Redis，最后写 cursor 完成标记。</td></tr>
+              <tr><td>F · Recovery</td><td><code>pkg/kvrecover</code></td><td>启动恢复 snapshot/cursor，并在 Kafka 追平后打开 ready gate。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>事件结构</h3>
+        <div class="flow">
+          <div class="flow-step"><strong>SGLang</strong><span>ZMQ PUB 三帧</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Collector</strong><span>ZMQ SUB + instance</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Kafka</strong><span>msgpack record</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>KV Message</strong><span>topic / sequence / payload</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>KVEventBatch</strong><span>ts / events / rank</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>领域事件</strong><span>Store / Remove / Clear</span></div>
+        </div>
+        <p>collector 不解码 <code>payload</code>；Lucario 的 Layer B 才负责把它解析为 SGLang 原生 <code>KVEventBatch</code>。</p>
+
+        <h3>Kafka 信封兼容性</h3>
+        <div class="callout"><strong>双格式兼容已实现：</strong>Layer A 优先识别 collector 的 <code>KafkaKVEnvelope{type, event}</code>，并在没有外层字段时回退解码历史扁平 <code>KafkaKVEventMessage</code>。<code>type="kv"</code> 解出 KV message；<code>type="engine_metrics"</code> 保留 event 原始 msgpack 并路由到 Metrics handler；未知 type 或残缺外层信封会被 Drop。</div>
+
+        <h3>Sequence Cursor</h3>
+        <ul>
+          <li><code>uninitialized</code>：没有可信起点；普通非零增量会触发 gap 并进入 stale。</li>
+          <li><code>healthy</code>：只接受 <code>LastSequence + 1</code>；旧序号按重复事件忽略。</li>
+          <li><code>stale</code>：忽略普通增量，直到收到独立的 <code>AllBlocksCleared</code>。</li>
+          <li><code>sequence=0</code>：合成事件，可以修改数据，但不推进连续序列。</li>
+        </ul>
+
+        <h3>写入事务边界</h3>
+        <div class="flow">
+          <div class="flow-step"><strong>Evaluate</strong><span>判定可信度</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Stage</strong><span>计算净 delta</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Redis Flush</strong><span>业务数据 → cursor</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Memory Commit</strong><span>Apply / Clear</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Kafka Commit</strong><span>Mark + Commit</span></div>
+        </div>
+        <p><code>pkg/kvcache.Service</code> 当前用全局 <code>mutationMu</code> 串行变更链路。Stage 和 Redis I/O 期间不持有 Cache 读写锁，因此查询继续读取上一份完整提交状态，不会看到半个 batch。</p>
+      </section>
+
+      <section id="consistency">
+        <h2>4. 一致性模型</h2>
+        <div class="callout"><strong>核心不变量：C ≤ R</strong><br>C 是 consumer group 已提交的 Kafka offset，R 是 Redis 已完整持久化的数据水位。Redis 成功后才允许 Kafka Commit。</div>
+        <ul>
+          <li>Redis Flush 或临时错误返回 Retry；当前 partition 指数退避，不提交 offset。</li>
+          <li>协议或不可重试数据错误返回 Drop 并提交；parent 冲突还会将对应 rank 标记为 stale。</li>
+          <li>进程若在 Redis 成功后、Kafka Commit 前退出，下一任 leader 会重放；Redis 命令和 Layer C 去重允许重复执行。</li>
+          <li>Flush 前与 Kafka 提交前分别检查 leader lease；运行中失租会关闭 active/ready 并终止进程。</li>
+          <li>该模型不是 Kafka、Redis、内存之间的分布式事务，而是在明确失败边界内保证不将未持久化增量当作已提交。</li>
+        </ul>
+      </section>
+
+      <section id="redis">
+        <h2>5. Redis 数据模型</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Key</th><th>类型</th><th>用途</th></tr></thead>
+            <tbody>
+              <tr><td><code>{prefix}kv:node:{hash}</code></td><td>Hash</td><td>PrefixNode；<code>__parent</code> 与 placements。</td></tr>
+              <tr><td><code>{prefix}kv:worker:{instance}:{rank}</code></td><td>Set</td><td>worker 拥有的 hash；节点枚举反向索引。</td></tr>
+              <tr><td><code>{prefix}kv:workers</code></td><td>Set</td><td>当前仍有 placement 的 worker。</td></tr>
+              <tr><td><code>{prefix}kv:cursor:{instance}:{rank}</code></td><td>String</td><td><code>state|sequence</code>，带 TTL。</td></tr>
+              <tr><td><code>{prefix}kv:cursor-workers</code></td><td>ZSet</td><td>cursor 目录，score 是过期时间。</td></tr>
+              <tr><td><code>{prefix}kv:leader:epoch</code></td><td>String</td><td>预留观测 key；当前不做 fencing。</td></tr>
+              <tr><td><code>lucario:leader</code></td><td>String + TTL</td><td>全局 leader lease，不受业务前缀影响。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>恢复不依赖全库 SCAN：先从两个 worker 目录枚举 worker，再用 SSCAN 读取 worker→hash 反向索引，最后通过 pipeline HGETALL 加载节点。加载器会在内存中修复正反向索引不一致，但不反写 Redis。</p>
+      </section>
+
+      <section id="lifecycle">
+        <h2>6. 启动、就绪与停机</h2>
+        <h3>启动与就绪</h3>
+        <ol class="timeline">
+          <li>初始化文件日志和 1 分钟总启动期限。</li>
+          <li>加载 Kconf，创建 Redis、HTTP listener、leader elector 和 Discovery。</li>
+          <li>创建 KV、Metrics、Kafka Consumer 与 KESS gRPC；API 保持 inactive/not-ready。</li>
+          <li>竞争 leader lease；超时未获得 lease 则启动失败。</li>
+          <li>leader 在 Kafka 启动前从 Redis 恢复 snapshot 与 cursor。</li>
+          <li>注入 Redis Sink，启动稳定 group 的 Kafka Consumer 和 KESS。</li>
+          <li>等待所有配置 partition 追平；之后打开 HTTP/gRPC active 和 health ready。</li>
+        </ol>
+        <p>由于底层 Kafka 封装不暴露 high watermark，catch-up 通过“消息时间足够新”或“无 in-flight 且达到 idle 窗口”近似判断。空 partition 经过完整 idle 窗口也视为追平。</p>
+        <h3>失败与停机</h3>
+        <p>HTTP、Kafka、KESS 或 elector 异常退出，以及任何服务阶段失租，都会终止当前进程。停机时先清除 ready/active/leader deadline，再在同一 10 秒期限内并行停止 HTTP、Kafka、KESS、elector 和 Discovery，最后关闭 Redis。</p>
+      </section>
+
+      <section id="modules">
+        <h2>7. 模块职责</h2>
+        <div class="module-grid">
+          <div class="module"><strong><code>cmd/lucario</code></strong>依赖装配、leader-only 启动、恢复 gate 与生命周期协调。</div>
+          <div class="module"><strong><code>pkg/config</code></strong>Kconf、端口、Layer E/F 默认值与组合校验。</div>
+          <div class="module"><strong><code>pkg/leader</code></strong>Redis lease 获取、续租、释放与本地 deadline。</div>
+          <div class="module"><strong><code>pkg/discovery</code></strong>Kubernetes Pod 监听和实例索引。</div>
+          <div class="module"><strong><code>pkg/consumer</code></strong>Kafka 顺序处理、重试、提交和追平进度。</div>
+          <div class="module"><strong><code>pkg/cursor</code></strong>per-rank sequence 状态机。</div>
+          <div class="module"><strong><code>pkg/kvcache</code></strong>内存账本、staging、apply/clear 与前缀匹配。</div>
+          <div class="module"><strong><code>pkg/kvsink</code></strong>Redis schema、同步写入、重试和内部指标。</div>
+          <div class="module"><strong><code>pkg/kvrecover</code></strong>snapshot 加载、修复和 catch-up 协调。</div>
+          <div class="module"><strong><code>pkg/api/*</code></strong>健康检查、前端、active gate 与空 gRPC service。</div>
+        </div>
+      </section>
+
+      <section id="config">
+        <h2>8. 关键运行配置</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>配置</th><th>默认行为</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code>kafka_partition_count</code></td><td>必填</td><td>Catch-up 期望检查的 partition 数。</td></tr>
+              <tr><td><code>redis_sink_enabled</code></td><td>开启</td><td>Layer E Redis Sink。</td></tr>
+              <tr><td><code>recovery_enabled</code></td><td>开启</td><td>Layer F snapshot 恢复。</td></tr>
+              <tr><td><code>redis_sink_shards</code></td><td>8</td><td>Sink worker 锁分片。</td></tr>
+              <tr><td><code>redis_sink_max_retry</code></td><td>10</td><td>单次 Flush 内部重试。</td></tr>
+              <tr><td><code>redis_cursor_ttl_seconds</code></td><td>72 小时</td><td>cursor 静默保留期。</td></tr>
+              <tr><td><code>recovery_scan_batch_size</code></td><td>500</td><td>SSCAN COUNT。</td></tr>
+              <tr><td><code>recovery_load_concurrency</code></td><td>4</td><td>并行 worker 加载数。</td></tr>
+              <tr><td><code>recovery_pipeline_depth</code></td><td>500</td><td>单批节点 HGETALL 数量。</td></tr>
+              <tr><td><code>recovery_timeout_seconds</code></td><td>5 分钟</td><td>snapshot 加载与 catch-up 各自超时。</td></tr>
+              <tr><td><code>catchup_freshness_seconds</code></td><td>5 秒</td><td>消息新鲜度阈值。</td></tr>
+              <tr><td><code>catchup_idle_seconds</code></td><td>3 秒</td><td>partition 空闲追平阈值。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout warning">配置禁止“开启 Sink、关闭 Recovery”的危险组合。两层可以同时显式关闭，以保留无持久化的旧行为。</div>
+      </section>
+
+      <section id="limits">
+        <h2>9. 当前限制与后续方向</h2>
+        <div class="limits-grid">
+          <div class="limit"><strong>业务 API</strong>HTTP `/v1` 和 gRPC RPC 尚未实现。</div>
+          <div class="limit"><strong>Metrics</strong>领域 service 仍为空实现。</div>
+          <div class="limit"><strong>Kafka 契约演进</strong>typed 与 legacy 已兼容；后续变更仍需保持跨仓库契约测试。</div>
+          <div class="limit"><strong>Leader fencing</strong>epoch 只有观测接口，未参与写入阻断。</div>
+          <div class="limit"><strong>变更并发</strong>全局 mutation mutex 限制写吞吐。</div>
+          <div class="limit"><strong>Redis Big Key</strong>节点 Hash 和 worker Set 尚未二次分片。</div>
+          <div class="limit"><strong>Catch-up 精度</strong>使用时间/空闲窗口，而非精确 Kafka lag。</div>
+        </div>
+      </section>
+
+      <section id="references">
+        <h2>10. 专题文档</h2>
+        <div class="docs">
+          <a href="architecture.md">Markdown 总架构</a>
+          <a href="kafka-events.md">Kafka 事件契约</a>
+          <a href="layer-d-sharded-apply-workers.md">Layer D</a>
+          <a href="layer-e-redis-sink.md">Layer E</a>
+          <a href="layer-f-recovery-observation.md">Layer F</a>
+          <a href="consistency.md">一致性模型</a>
+          <a href="storage.md">存储状态</a>
+          <a href="api.md">HTTP 与 gRPC</a>
+          <a href="redis-usage.md">Redis 接入规范</a>
+          <a href="frontend.md">前端开发</a>
+        </div>
+      </section>
+
+      <footer>Lucario Architecture · Standalone HTML document</footer>
+    </main>
+  </div>
+</body>
+</html>

@@ -12,7 +12,7 @@ Layer E 位于 Layer D（`pkg/kvcache` 内存 PrefixHash 账本）之后，负�
 Redis 的定位（明确）：
 
 - **唯一读者**是本项目自身的 Layer F 恢复流程；
-- **不**作为 SoT（source of truth）——Kafka 才是；
+- **不**作为 SoT（source of truth）——对 Lucario 而言，collector 写入的 Kafka 事件流才是可重放事实源；
 - **不**服务在线查询、**不**跨项目共享、**不**用于多副本强一致；
 - 目标是让进程崩溃/发版重启后**几秒内**从 Redis 拉回内存账本，再靠 Kafka replay 补齐差距。
 

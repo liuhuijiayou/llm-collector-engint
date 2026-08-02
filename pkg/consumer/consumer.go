@@ -197,7 +197,7 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	case events.TypeKV:
 		return preparedEvent{typeName: events.TypeKV, handle: func() events.Result { return c.handleKV(msg, c.isLeader()) }}
 	case events.TypeMetrics:
-		// 传输层当前不产出 metrics 事件；分支预留以保持路由结构完整。
+		// collector 的 engine_metrics typed envelope 会被 Layer A 归一化到此路由。
 		return preparedEvent{typeName: events.TypeMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
 	default:
 		return preparedEvent{dropErr: fmt.Errorf("unknown transport route %q", route)}
