@@ -37,7 +37,7 @@ Redis 接入规范复用 [redis-usage.md](redis-usage.md) 中 meta-manager 已�
 | `pkg/redis` | 创建和关闭 Kedis 客户端 |
 | `pkg/leader` | 使用 Redis key `lucario:leader` 维护 Kafka handler 的 leader 状态 |
 | `pkg/discovery` | 每个实例监听多个 Kubernetes 集群中的推理 Pod，维护本地实例列表 |
-| `pkg/consumer` | 每个实例使用独立 group，按 partition 同步校验和处理 Kafka 事件，由框架自动提交 offset；`Retry` 结论在 `Dispatch` 内有界退避重试 |
+| `pkg/consumer` | Leader 使用稳定 group，按 partition 同步校验和处理 Kafka 事件；仅在 `Ack`/明确 `Drop` 后手动标记 offset，`Retry` 持续退避且不提交 |
 | `pkg/consumer/events` | Layer A msgpack 传输信封定义、解码、校验与处理路由判别 |
 | `pkg/kvevent` | Layer B 领域事件契约与 `KVEventBatch` 解码 |
 | `pkg/cursor` | Layer C Sequence Cursor：去重、gap 识别、clear barrier 与 stale 状态机 |
@@ -48,19 +48,19 @@ Redis 接入规范复用 [redis-usage.md](redis-usage.md) 中 meta-manager 已�
 
 ## Kafka 处理与提交
 
-Consumer group 由 `KWS_SERVICE_NAME`、`KWS_SERVICE_PAZ`、`KWS_SERVICE_STAGE` 和 Pod 名最后一段组成并转为小写。每个实例使用不同 group，因此都会收到完整事件流。handler 执行时会收到当前 `isLeader` 状态。
+Consumer group 由 `KWS_SERVICE_NAME`、`KWS_SERVICE_PAZ`、`KWS_SERVICE_STAGE` 和固定后缀 `kv-leader` 组成并转为小写，不包含 Pod 名。只有持有 leader lease 的实例启动 Consumer；接任者使用同一 group 从已提交 offset 继续。
 
-同一 partition 内的事件按 Kafka 顺序同步处理；不同 partition 由 consumer group 并发处理。callback 返回后，Kafka 框架自动标记消息并按其默认周期提交 offset。进程在提交前崩溃或发生 rebalance 时可能重复消费，当前项目接受该语义，handler 必须保持幂等。
+同一 partition 内的事件按 Kafka 顺序同步处理；不同 partition 并发处理。Consumer 开启 `ManualCommit + ManualMark`：只有 Redis Flush 成功后的 `Ack`，或明确不可重试的 `Drop`，才显式标记并同步提交 offset。进程在 Redis 成功后、Kafka Commit 前崩溃时可能重复消费，handler 必须保持幂等。
 
 合法事件会在 callback 内调用对应 handler。每条 Kafka record value 是 Layer A 的 msgpack 传输信封 `events.KafkaKVEventMessage`；由于信封不带类型判别字段，处理路由依据其 `Topic`（ZMQ 主题过滤器）判定，空值与 `kv` 都归为 KV 事件。
 
 handler 返回 `events.Result`，其 `Disposition` 决定后续动作：
 
 - `Ack`：处理成功，callback 直接返回。
-- `Retry`：在 `Dispatch` 内以 100ms 起始、5s 上限的指数退避重试，最多 6 次。因框架自动提交 offset，重试期间会阻塞该 partition 的后续消息，故必须有界；重试耗尽后按丢弃处理。consumer 关闭时立即中止等待中的重试。
+- `Retry`：在 `Dispatch` 内做指数退避重试，100ms 起步、最大 5s。该消息持续阻塞当前 partition，且不会标记 offset；只有处理成功或 Consumer 关闭才结束。Consumer 关闭时立即中止等待，并保持该消息未提交，供下一任 Leader 重放。
 - `Drop`：不可重试的协议/数据错误，直接丢弃。
 
-msgpack 解码失败、传输层校验不通过、未知 disposition、重试耗尽或 handler panic 的事件，都会记录 topic、partition、offset、payload 大小和 SHA-256 后跳过。
+msgpack 解码失败和传输层校验不通过属于明确 `Drop`，记录证据后提交 offset；未知 disposition、`Retry` 被关闭中断或 handler panic 不提交 offset，交给下一任 Leader 重放。
 
 ## 生命周期
 

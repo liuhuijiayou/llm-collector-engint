@@ -5,29 +5,44 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 )
 
+var ErrLeaderLeaseLost = errors.New("leader lease is not active")
+
 type Service struct {
-	redis     *redis.Client
 	discovery *discovery.Discovery
 	cursors   *cursor.Tracker
 	cache     *Cache
+	// mutationMu 串行化 Stage → Redis Flush → Cache/Cursor Commit。
+	// 不持有 Cache 锁等待 Redis，因此在线查询仍可读取上一份已提交状态。
+	mutationMu sync.Mutex
+	// sink 将内存变更同步落到 Redis。nil 表示未启用 Layer E，此时行为
+	// 与引入 Layer E 之前完全一致。
+	sink Sink
 }
 
-func New(redis *redis.Client, discovery *discovery.Discovery) *Service {
+func New(discovery *discovery.Discovery) *Service {
 	return &Service{
-		redis:     redis,
 		discovery: discovery,
 		cursors:   cursor.NewTracker(),
 		cache:     NewCache(),
 	}
 }
+
+// SetSink 注入 Layer E。必须在开始消费 Kafka 之前调用。
+func (svc *Service) SetSink(sink Sink) { svc.sink = sink }
+
+// Cache 暴露内存索引，供 Layer F 恢复时回填 snapshot。
+func (svc *Service) Cache() *Cache { return svc.cache }
+
+// Cursors 暴露 Layer C tracker，供 Layer F 恢复 cursor 状态。
+func (svc *Service) Cursors() *cursor.Tracker { return svc.cursors }
 
 // handleContext 聚合一条消息在 Layer B→C→D 处理链路中的共享数据，
 // 避免各阶段重复传递原始消息、领域批次和 Cursor Key。
@@ -35,20 +50,26 @@ type handleContext struct {
 	message events.KafkaKVEventMessage
 	batch   kvevent.KVEventBatch
 	key     cursor.Key
+	// isLeader 门控 Layer E 的 Redis 写入。
+	//
+	// Consumer 只在持有 lease 的 leader 上运行；处理期间一旦失租，本标记会让
+	// flush 返回 Retry，禁止提交 cursor 和 Kafka offset。
+	isLeader bool
 }
 
 // Handle 编排 Layer B→C→D：先解码领域事件，再用 Sequence Cursor 判断可信度，
-// 最后应用到 Layer D。只有 Layer D 成功后才提交游标。
+// 最后应用到 Layer D。只有 Layer D 与 Layer E 都成功后才提交游标。
 //
-// isLeader 表示本 Pod 当前是否持有 leader lease。Layer C/D 仅操作本地内存状态，
-// 所有副本都必须应用，否则一旦成为 leader 会出现状态空洞；该参数留给 Layer E
-// （Redis Sink）落地后用于门控外部写入副作用。
+// isLeader 表示本 Pod 当前是否持有 leader lease。正常情况下只有 leader 会调用
+// Handle；参数仍在每次处理时检查，以覆盖消息执行过程中失租的竞态窗口。
 func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
-	ctx, err := decodeHandleContext(msg)
+	ctx, err := decodeHandleContext(msg, isLeader)
 	if err != nil {
 		return handleDecodeError(msg, err)
 	}
 
+	svc.mutationMu.Lock()
+	defer svc.mutationMu.Unlock()
 	clearBarrier, err := classifyClearBarrier(ctx.batch)
 	if err != nil {
 		return svc.handleInvalidClearBarrier(ctx, err)
@@ -60,14 +81,15 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 
 // decodeHandleContext 解码 Layer A 中的不透明 Payload，并根据实例名和
 // attn_dp_rank 构造独立的 Sequence Cursor Key。
-func decodeHandleContext(msg events.KafkaKVEventMessage) (handleContext, error) {
+func decodeHandleContext(msg events.KafkaKVEventMessage, isLeader bool) (handleContext, error) {
 	batch, err := kvevent.DecodeBatch(msg.Payload)
 	if err != nil {
 		return handleContext{}, err
 	}
 	return handleContext{
-		message: msg,
-		batch:   batch,
+		message:  msg,
+		batch:    batch,
+		isLeader: isLeader,
 		key: cursor.Key{
 			InstanceName: msg.InstanceName,
 			AttnDPRank:   batch.AttnDpRank,
@@ -150,10 +172,22 @@ func (svc *Service) handleGap(ctx handleContext, evaluation cursor.Evaluation) e
 	return events.Result{Disposition: events.Ack}
 }
 
-// handleClearBarrier 先清空 Layer D 中该 rank 的旧状态，再重置 Cursor。
-// 清空或提交失败均返回 Retry，确保游标不会在旧状态清理成功前恢复 Healthy。
+// handleClearBarrier 先计算清空 delta，Redis 成功后才清理 Layer D 并重置 Cursor。
+// 任一步失败均返回 Retry，正式内存只暴露上一份已完整持久化的状态。
+//
+// 顺序必须保持 Stage → Redis → ClearRank → CommitClearBarrier。Redis 失败时不执行
+// ClearRank，因此查询仍看到上一份已提交状态；重投可从同一基线生成相同 Drops。
 func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	if err := svc.clearRank(ctx.key); err != nil {
+	delta, err := svc.stageClearRank(ctx.key)
+	if err != nil {
+		return events.Result{Disposition: events.Retry, Err: err}
+	}
+	delta.SeqHi = evaluation.Sequence
+	delta.CursorState = cursor.StateHealthy.String()
+	if err := svc.flush(ctx, delta); err != nil {
+		return events.Result{Disposition: events.Retry, Err: err}
+	}
+	if _, err := svc.clearRank(ctx.key); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
 	if err := svc.cursors.CommitClearBarrier(evaluation); err != nil {
@@ -162,10 +196,24 @@ func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Eval
 	return events.Result{Disposition: events.Ack}
 }
 
-// handleApply 先把连续批次应用到 Layer D，再提交 Cursor。
-// 任一步失败都返回 Retry，保证 LastSequence 仅表示已成功应用的数据。
+// handleApply 先计算连续批次的 delta，持久化成功后再应用 Layer D、提交 Cursor。
+// 任一步失败都返回 Retry，保证内存与 LastSequence 只反映已完整持久化的数据。
+//
+// flush 必须在 CommitApply 之前，顺序不可颠倒：
+//   - flush 成功、commit 失败：重投时判 DecisionApply，重走一遍（幂等，仅多一次写）；
+//   - commit 成功、flush 失败：重投时判 DecisionDuplicate 直接 Ack，
+//     那批 delta 将永久不进 Redis。
 func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	if err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
+	delta, err := svc.stageBatch(ctx.key, ctx.batch)
+	if err != nil {
+		return svc.handleApplyError(ctx, err)
+	}
+	delta.SeqHi = evaluation.Sequence
+	delta.CursorState = cursor.StateHealthy.String()
+	if err := svc.flush(ctx, delta); err != nil {
+		return events.Result{Disposition: events.Retry, Err: err}
+	}
+	if _, err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
 	if err := svc.cursors.CommitApply(evaluation); err != nil {
@@ -175,11 +223,47 @@ func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation)
 }
 
 // handleSynthetic 应用 sequence=0 的合成事件，但不推进任何 Cursor。
+// 它依旧修改了内存，因此同样必须持久化。
 func (svc *Service) handleSynthetic(ctx handleContext) events.Result {
-	if err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
+	delta, err := svc.stageBatch(ctx.key, ctx.batch)
+	if err != nil {
+		return svc.handleApplyError(ctx, err)
+	}
+	// 合成事件不参与连续序列，不能把 0 写成持久化的 SeqHi，否则恢复后会把它
+	// 当成可信基线。此处沿用当前已提交的游标快照。
+	snapshot := svc.cursors.Snapshot(ctx.key)
+	delta.SeqHi = snapshot.LastSequence
+	delta.CursorState = snapshot.State.String()
+	if err := svc.flush(ctx, delta); err != nil {
+		return events.Result{Disposition: events.Retry, Err: err}
+	}
+	if _, err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
 	return events.Result{Disposition: events.Ack}
+}
+
+// flush 把内存变更同步落到 Redis。
+//
+// 这是核心不变量 C ≤ R 的实现点：Consumer 使用 ManualMark，仅在 Handle 返回
+// Ack/明确 Drop 后才标记 offset。因为 offset 一旦推进就无法回退，所以必须先把
+// 数据钉在 Redis 里；若处理期间失租，则返回 Retry 且不提交 offset。
+func (svc *Service) flush(ctx handleContext, delta StagedDelta) error {
+	if svc.sink == nil {
+		return nil
+	}
+	if !ctx.isLeader {
+		return ErrLeaderLeaseLost
+	}
+	if err := svc.sink.Flush(delta); err != nil {
+		slog.Error("persist kv delta to redis failed",
+			"instance", ctx.message.InstanceName,
+			"attn_dp_rank", ctx.batch.AttnDpRank,
+			"sequence", ctx.message.Sequence,
+			"err", err)
+		return err
+	}
+	return nil
 }
 
 // handleApplyError 将不可重试的 Layer D 数据错误转换为 Stale + Drop；
@@ -197,15 +281,24 @@ func (svc *Service) handleApplyError(ctx handleContext, err error) events.Result
 	return events.Result{Disposition: events.Retry, Err: err}
 }
 
-// applyBatch 是 Layer D 的同步写入边界。Cache 成功返回后，调用方才可提交 Cursor。
-func (svc *Service) applyBatch(key cursor.Key, batch kvevent.KVEventBatch) error {
+// applyBatch 是 Layer D 的同步写入边界。返回的 delta 必须经 Layer E 持久化成功，
+// 调用方才可提交 Cursor。
+func (svc *Service) applyBatch(key cursor.Key, batch kvevent.KVEventBatch) (StagedDelta, error) {
 	return svc.cache.ApplyBatch(workerKeyFromCursor(key), batch)
 }
 
-// clearRank 清理当前实例/rank 的全部 medium placement。清理成功后调用方才可
+func (svc *Service) stageBatch(key cursor.Key, batch kvevent.KVEventBatch) (StagedDelta, error) {
+	return svc.cache.StageBatch(workerKeyFromCursor(key), batch)
+}
+
+// clearRank 清理当前实例/rank 的全部 medium placement。清理并持久化成功后调用方才可
 // CommitClearBarrier，将该流恢复为 Healthy。
-func (svc *Service) clearRank(key cursor.Key) error {
+func (svc *Service) clearRank(key cursor.Key) (StagedDelta, error) {
 	return svc.cache.ClearRank(workerKeyFromCursor(key))
+}
+
+func (svc *Service) stageClearRank(key cursor.Key) (StagedDelta, error) {
+	return svc.cache.StageClearRank(workerKeyFromCursor(key))
 }
 
 func workerKeyFromCursor(key cursor.Key) WorkerKey {

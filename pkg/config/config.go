@@ -14,17 +14,37 @@ import (
 )
 
 type Runtime struct {
-	Bizdef             string            `json:"bizdef"`
-	KESSServiceName    string            `json:"kess_service_name"`
-	KafkaTopic         string            `json:"kafka_topic"`
-	RedisResource      string            `json:"redis_resource"`
-	LeaderLeaseSeconds int               `json:"leader_lease_seconds"`
-	LeaderRenewSeconds int               `json:"leader_renew_seconds"`
-	K8SMap             map[string]string `json:"k8s_map"`
-	ExcludedDC         string            `json:"excluded_dc"`
-	DiscoveryK8S       *DiscoveryK8S     `json:"discovery_k8s"`
-	HTTPPort           int               `json:"-"`
-	GRPCPort           int               `json:"-"`
+	Bizdef              string            `json:"bizdef"`
+	KESSServiceName     string            `json:"kess_service_name"`
+	KafkaTopic          string            `json:"kafka_topic"`
+	KafkaPartitionCount int               `json:"kafka_partition_count"`
+	RedisResource       string            `json:"redis_resource"`
+	LeaderLeaseSeconds  int               `json:"leader_lease_seconds"`
+	LeaderRenewSeconds  int               `json:"leader_renew_seconds"`
+	K8SMap              map[string]string `json:"k8s_map"`
+	ExcludedDC          string            `json:"excluded_dc"`
+	DiscoveryK8S        *DiscoveryK8S     `json:"discovery_k8s"`
+
+	// Layer E：Redis Sink。把内存账本变更同步写入 Redis 作为恢复用 snapshot。
+	//
+	// RedisSinkEnabled 用指针以区分「未配置」与「显式关闭」：未配置时默认开启。
+	RedisSinkEnabled      *bool  `json:"redis_sink_enabled"`
+	RedisSinkPrefix       string `json:"redis_sink_prefix"`
+	RedisSinkShards       int    `json:"redis_sink_shards"`
+	RedisSinkMaxRetry     int    `json:"redis_sink_max_retry"`
+	RedisCursorTTLSeconds int    `json:"redis_cursor_ttl_seconds"`
+
+	// Layer F：Recovery。启动时从 Redis 恢复内存账本与游标。
+	RecoveryEnabled         *bool `json:"recovery_enabled"`
+	RecoveryScanBatchSize   int64 `json:"recovery_scan_batch_size"`
+	RecoveryLoadConcurrency int   `json:"recovery_load_concurrency"`
+	RecoveryPipelineDepth   int   `json:"recovery_pipeline_depth"`
+	RecoveryTimeoutSeconds  int   `json:"recovery_timeout_seconds"`
+	CatchUpFreshnessSeconds int   `json:"catchup_freshness_seconds"`
+	CatchUpIdleSeconds      int   `json:"catchup_idle_seconds"`
+
+	HTTPPort int `json:"-"`
+	GRPCPort int `json:"-"`
 }
 
 type DiscoveryK8S struct {
@@ -73,10 +93,82 @@ func Parse(raw string) (Runtime, error) {
 	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.RedisResource == "" {
 		return Runtime{}, fmt.Errorf("Kconf JSON has required empty fields")
 	}
+	if cfg.KafkaPartitionCount <= 0 {
+		return Runtime{}, fmt.Errorf("kafka_partition_count must be positive")
+	}
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {
 		return Runtime{}, fmt.Errorf("leader_lease_seconds must be greater than leader_renew_seconds, both positive")
 	}
+	if err := cfg.validateLayerEF(); err != nil {
+		return Runtime{}, err
+	}
 	return cfg, nil
+}
+
+// validateLayerEF 校验 Layer E/F 的配置。
+//
+// 只拒绝负值；零值一律视为「未配置」并在各层的 withDefaults 中填充默认，
+// 沿用本项目既有的配置风格。
+func (c Runtime) validateLayerEF() error {
+	if c.RedisSinkShards < 0 || c.RedisSinkMaxRetry < 0 || c.RedisCursorTTLSeconds < 0 {
+		return fmt.Errorf("redis sink shards, max retry, and cursor TTL must not be negative")
+	}
+	if c.RecoveryScanBatchSize < 0 || c.RecoveryLoadConcurrency < 0 || c.RecoveryPipelineDepth < 0 {
+		return fmt.Errorf("recovery scan batch size, load concurrency, and pipeline depth must not be negative")
+	}
+	if c.RecoveryTimeoutSeconds < 0 || c.CatchUpFreshnessSeconds < 0 || c.CatchUpIdleSeconds < 0 {
+		return fmt.Errorf("recovery timeout and catch-up windows must not be negative")
+	}
+	// Layer E 与 Layer F 读写同一份数据，前缀由同一个字段提供，因此无需交叉校验；
+	// 但启用 Sink 而不启用 Recovery 会导致重启后从空账本开始并覆盖 Redis，
+	// 属于危险组合，明确拒绝。
+	if c.SinkEnabled() && !c.RecoveryLoadEnabled() {
+		return fmt.Errorf("redis_sink_enabled requires recovery_enabled: writing without restoring would overwrite the snapshot")
+	}
+	return nil
+}
+
+// SinkEnabled 表示是否启用 Layer E。未配置时默认开启。
+func (c Runtime) SinkEnabled() bool {
+	return c.RedisSinkEnabled == nil || *c.RedisSinkEnabled
+}
+
+// RecoveryLoadEnabled 表示是否启用 Layer F。未配置时默认开启。
+func (c Runtime) RecoveryLoadEnabled() bool {
+	return c.RecoveryEnabled == nil || *c.RecoveryEnabled
+}
+
+// RedisCursorTTL 返回空 worker cursor 的最长保留时间，默认 72 小时。
+// 每次成功写入 cursor 都会刷新 TTL；过期后普通增量仍按未初始化流失败安全处理。
+func (c Runtime) RedisCursorTTL() time.Duration {
+	if c.RedisCursorTTLSeconds <= 0 {
+		return 72 * time.Hour
+	}
+	return time.Duration(c.RedisCursorTTLSeconds) * time.Second
+}
+
+// RecoveryTimeout 返回恢复整体超时，默认 5 分钟。
+func (c Runtime) RecoveryTimeout() time.Duration {
+	if c.RecoveryTimeoutSeconds <= 0 {
+		return 5 * time.Minute
+	}
+	return time.Duration(c.RecoveryTimeoutSeconds) * time.Second
+}
+
+// CatchUpFreshness 返回「消息足够新即视为追平」的阈值，默认 5 秒。
+func (c Runtime) CatchUpFreshness() time.Duration {
+	if c.CatchUpFreshnessSeconds <= 0 {
+		return 5 * time.Second
+	}
+	return time.Duration(c.CatchUpFreshnessSeconds) * time.Second
+}
+
+// CatchUpIdle 返回「无新消息即视为消费到底」的阈值，默认 3 秒。
+func (c Runtime) CatchUpIdle() time.Duration {
+	if c.CatchUpIdleSeconds <= 0 {
+		return 3 * time.Second
+	}
+	return time.Duration(c.CatchUpIdleSeconds) * time.Second
 }
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }

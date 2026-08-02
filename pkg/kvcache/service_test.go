@@ -10,7 +10,7 @@ import (
 )
 
 func TestHandleSequenceCursorLifecycle(t *testing.T) {
-	svc := New(nil, nil)
+	svc := New(nil)
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
 
 	// A new stream must start from an isolated AllBlocksCleared clear barrier.
@@ -49,7 +49,7 @@ func TestHandleSequenceCursorLifecycle(t *testing.T) {
 }
 
 func TestHandleParentConflictMarksStreamStale(t *testing.T) {
-	svc := New(nil, nil)
+	svc := New(nil)
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
@@ -67,7 +67,7 @@ func TestHandleParentConflictMarksStreamStale(t *testing.T) {
 }
 
 func TestHandleMaintainsIndependentRankCursors(t *testing.T) {
-	svc := New(nil, nil)
+	svc := New(nil)
 	for rank, sequence := range map[int]uint64{0: 10, 1: 20} {
 		assertDisposition(t, handle(svc, testMessage(t, "engine-a", sequence, rank,
 			[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
@@ -83,7 +83,7 @@ func TestHandleMaintainsIndependentRankCursors(t *testing.T) {
 }
 
 func TestHandleRejectsMixedClearBarrierAndMarksStale(t *testing.T) {
-	svc := New(nil, nil)
+	svc := New(nil)
 	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
@@ -119,6 +119,10 @@ func storedEvent(hash int64, parent *int64) []interface{} {
 		rawParent = *parent
 	}
 	return []interface{}{"BlockStored", []int64{hash}, rawParent, []uint32{1}, 16, nil, "GPU"}
+}
+
+func removedEvent(hash int64) []interface{} {
+	return []interface{}{"BlockRemoved", []int64{hash}, "GPU"}
 }
 
 func int64Ptr(value int64) *int64 { return &value }

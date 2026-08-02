@@ -7,13 +7,13 @@ func TestMatchPrefixReturnsContinuousMatchesPerWorker(t *testing.T) {
 	workerA := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	workerB := WorkerKey{InstanceName: "engine-b", AttnDPRank: 1}
 
-	if err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{101, 102, 103}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{101, 102, 103}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{103}, int64Pointer(102), "CPU"))); err != nil {
+	if _, err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{103}, int64Pointer(102), "CPU"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(workerB, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(workerB, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -28,10 +28,10 @@ func TestMatchPrefixReturnsContinuousMatchesPerWorker(t *testing.T) {
 func TestMatchPrefixStopsAtMissingMiddleBlock(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{104}, int64Pointer(103), "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{104}, int64Pointer(103), "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -45,10 +45,10 @@ func TestMatchPrefixStopsAtMissingMiddleBlock(t *testing.T) {
 func TestMatchPrefixStopsAtParentMismatch(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{102}, int64Pointer(999), "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{102}, int64Pointer(999), "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,7 +62,7 @@ func TestMatchPrefixStopsAtParentMismatch(t *testing.T) {
 func TestMatchPrefixReturnsIndependentCopies(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 

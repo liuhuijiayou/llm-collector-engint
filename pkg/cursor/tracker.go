@@ -23,6 +23,35 @@ const (
 	StateStale
 )
 
+// String 返回持久化用的稳定名称。
+//
+// Layer E 会把它连同 LastSequence 一起写入 Redis，Layer F 再解析回来。
+// 只持久化序号是不够的：无法区分「healthy，可以接下一条」与「stale，必须等
+// Clear Barrier」，误判为 healthy 会把不可信事件应用进索引。
+func (s State) String() string {
+	switch s {
+	case StateHealthy:
+		return "healthy"
+	case StateStale:
+		return "stale"
+	default:
+		return "uninitialized"
+	}
+}
+
+// ParseState 是 String 的逆操作。未知取值一律降级为 StateStale，
+// 这是失败安全的方向：宁可等一个 Clear Barrier，也不要信任来源不明的序号。
+func ParseState(value string) State {
+	switch value {
+	case "healthy":
+		return StateHealthy
+	case "stale":
+		return StateStale
+	default:
+		return StateStale
+	}
+}
+
 // Decision tells the caller how to handle the current batch.
 type Decision uint8
 
@@ -200,4 +229,23 @@ func (t *Tracker) Snapshot(key Key) Snapshot {
 		return Snapshot{State: StateUninitialized}
 	}
 	return Snapshot{State: current.state, LastSequence: current.lastSequence}
+}
+
+// Restore 用 Layer F 从 Redis 加载的游标状态重建 tracker。
+//
+// 必须在开始消费 Kafka 之前调用。如果不恢复游标，重放的第一条消息会命中
+// StateUninitialized 分支被判成 Gap 并标记 Stale，之后所有增量都会被忽略，
+// 直到引擎下次重启发出 AllBlocksCleared——内存里躺着从 Redis 恢复的数据
+// 却永不更新，比崩溃更难发现。
+func (t *Tracker) Restore(snapshots map[Key]Snapshot) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) != 0 {
+		return fmt.Errorf("cursor: Restore requires an empty tracker")
+	}
+	t.entries = make(map[Key]entry, len(snapshots))
+	for key, snapshot := range snapshots {
+		t.entries[key] = entry{state: snapshot.State, lastSequence: snapshot.LastSequence}
+	}
+	return nil
 }

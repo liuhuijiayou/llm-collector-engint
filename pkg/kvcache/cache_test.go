@@ -16,10 +16,10 @@ func TestCacheStoreBuildsChainAndIsIdempotent(t *testing.T) {
 	parent := int64(100)
 	batch := batchOf(storedKVEvent([]int64{101, 102, 103}, &parent, "GPU"))
 
-	if err := cache.ApplyBatch(worker, batch); err != nil {
+	if _, err := cache.ApplyBatch(worker, batch); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(worker, batch); err != nil {
+	if _, err := cache.ApplyBatch(worker, batch); err != nil {
 		t.Fatalf("idempotent store failed: %v", err)
 	}
 
@@ -44,7 +44,7 @@ func TestCacheStoreSupportsMultipleWorkersAndMedia(t *testing.T) {
 		{workerA, "CPU"},
 		{workerB, "GPU"},
 	} {
-		if err := cache.ApplyBatch(tc.worker, batchOf(storedKVEvent([]int64{101}, nil, tc.medium))); err != nil {
+		if _, err := cache.ApplyBatch(tc.worker, batchOf(storedKVEvent([]int64{101}, nil, tc.medium))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -59,18 +59,18 @@ func TestCacheRemoveDeletesAllWorkerMediaOnly(t *testing.T) {
 	workerA := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	workerB := WorkerKey{InstanceName: "engine-b", AttnDPRank: 0}
 	for _, medium := range []string{"GPU", "CPU"} {
-		if err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
+		if _, err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := cache.ApplyBatch(workerB, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(workerB, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
+	if _, err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
+	if _, err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
 		t.Fatalf("idempotent remove failed: %v", err)
 	}
 
@@ -93,15 +93,15 @@ func TestCacheClearRankDoesNotAffectOtherRanks(t *testing.T) {
 	rank0 := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	rank1 := WorkerKey{InstanceName: "engine-a", AttnDPRank: 1}
 	for _, worker := range []WorkerKey{rank0, rank1} {
-		if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
+		if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if err := cache.ClearRank(rank0); err != nil {
+	if _, err := cache.ClearRank(rank0); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ClearRank(rank0); err != nil {
+	if _, err := cache.ClearRank(rank0); err != nil {
 		t.Fatalf("idempotent clear failed: %v", err)
 	}
 	if _, exists := cache.workerHashes[rank0]; exists {
@@ -123,12 +123,12 @@ func TestCacheParentConflictRejectsWholeBatch(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	parent100 := int64(100)
-	if err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
 	parent999 := int64(999)
-	err := cache.ApplyBatch(worker, batchOf(
+	_, err := cache.ApplyBatch(worker, batchOf(
 		storedKVEvent([]int64{200}, nil, "GPU"),
 		storedKVEvent([]int64{101}, &parent999, "GPU"),
 	))

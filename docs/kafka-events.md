@@ -45,4 +45,4 @@ Consumer 当前只要求 `metrics` 和 `instance_id` 非空。`timestamp_ms` 和
 | 合法事件 | 在 Kafka callback 内同步调用对应 handler |
 | 非法事件或 handler panic | 记录 topic、partition、offset、payload 大小和 SHA-256 后跳过 |
 
-应用不重试。callback 返回后由 Kafka 框架自动标记消息并按默认周期提交 offset；进程在提交前崩溃或发生 rebalance 时可能重复消费，当前项目接受该语义，handler 必须保持幂等。同一 partition 内顺序处理，不同 partition 可以并发处理。
+Consumer 使用手动标记与提交：业务成功或明确不可重试的 `Drop` 才推进 offset；Redis 等临时错误会持续退避，且不提交该消息。进程在 Redis 成功后、Kafka Commit 前崩溃时可能重复消费，因此 handler 必须保持幂等。同一 partition 内顺序处理，不同 partition 可以并发处理。

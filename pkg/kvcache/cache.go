@@ -3,6 +3,7 @@ package kvcache
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -33,39 +34,62 @@ func NewCache() *Cache {
 
 // ApplyBatch 原子应用一个可信、有序的 KVEventBatch。
 // 它先校验完整 batch，再按原始事件顺序修改正向和反向索引。
-func (c *Cache) ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) error {
+//
+// 返回的 StagedDelta 描述本次的净变更，供 Layer E 持久化到 Redis。它在写锁内
+// 构造完毕，因此调用方可以在锁外安全使用。
+func (c *Cache) ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if err := c.validateBatchLocked(batch); err != nil {
-		return err
+		return StagedDelta{}, err
+	}
+	touched := make(map[PrefixHash]struct{})
+	before := make(map[PrefixHash]*PrefixNode)
+	for _, event := range batch.Events {
+		for _, rawHash := range event.Hashes {
+			hash := PrefixHash(rawHash)
+			touched[hash] = struct{}{}
+			if _, copied := before[hash]; !copied {
+				if node := c.nodes[hash]; node != nil {
+					before[hash] = cloneNode(node)
+				}
+			}
+		}
 	}
 
+	// applyDelta 仅供底层操作记录中间变化；对外返回值会在整个 batch
+	// 按 EventIndex 执行完后，由 before/after 差分统一构造。
+	applyDelta := newStagedDelta(worker)
 	updatedAt := c.now()
 	for _, event := range batch.Events {
 		switch event.Kind {
 		case kvevent.KindBlockStored:
-			c.applyStoreLocked(worker, event, updatedAt)
+			c.applyStoreLocked(worker, event, updatedAt, &applyDelta)
 		case kvevent.KindBlockRemoved:
-			c.applyRemoveLocked(worker, event.Hashes)
+			c.applyRemoveLocked(worker, event.Hashes, &applyDelta)
 		default:
-			return fmt.Errorf("%w: unsupported event kind %q", ErrInvalidEvent, event.Kind)
+			return StagedDelta{}, fmt.Errorf("%w: unsupported event kind %q", ErrInvalidEvent, event.Kind)
 		}
 	}
-	return nil
+	return buildNetDelta(worker, before, c.nodes, touched), nil
 }
 
 // ClearRank 幂等删除当前 worker/rank 的全部 medium placement。
-func (c *Cache) ClearRank(worker WorkerKey) error {
+//
+// 返回的 delta 带 Cleared=true，并在 Drops 中精确列出被删除的 (hash, medium)。
+// Layer E 因此不需要回查 Redis 反向索引即可生成删除命令。
+func (c *Cache) ClearRank(worker WorkerKey) (StagedDelta, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	hashes := c.workerHashes[worker]
-	for hash := range hashes {
-		c.removeWorkerPlacementsLocked(worker, hash)
+	delta := newStagedDelta(worker)
+	delta.Cleared = true
+	for hash := range c.workerHashes[worker] {
+		c.removeWorkerPlacementsLocked(worker, hash, &delta)
 	}
 	delete(c.workerHashes, worker)
-	return nil
+	return delta, nil
 }
 
 // validateBatchLocked 对整个 KVEventBatch 做"预检"，只读校验、不修改任何索引。
@@ -153,7 +177,7 @@ func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
 	return nil
 }
 
-func (c *Cache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, updatedAt time.Time) {
+func (c *Cache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, updatedAt time.Time, delta *StagedDelta) {
 	parent := prefixHashFromInt64(event.Parent)
 	if c.workerHashes[worker] == nil {
 		c.workerHashes[worker] = make(map[PrefixHash]struct{})
@@ -174,35 +198,48 @@ func (c *Cache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, update
 		placementKey := PlacementKey{Worker: worker, Medium: event.Medium}
 		node.Placements[placementKey] = Placement{Key: placementKey, UpdatedAt: updatedAt}
 		c.workerHashes[worker][hash] = struct{}{}
+		// 上报节点已确认的 ParentHash 而不是本次声明的 parent：两者在校验通过后
+		// 必然相同，但用已确认值可以避免把 nil/非 nil 的判断重复一遍。
+		delta.addPut(hash, node.ParentHash, event.Medium, updatedAt)
 		parent = prefixHashPointer(hash)
 	}
 }
 
-func (c *Cache) applyRemoveLocked(worker WorkerKey, rawHashes []int64) {
+func (c *Cache) applyRemoveLocked(worker WorkerKey, rawHashes []int64, delta *StagedDelta) {
 	for _, rawHash := range rawHashes {
-		c.removeWorkerPlacementsLocked(worker, PrefixHash(rawHash))
+		c.removeWorkerPlacementsLocked(worker, PrefixHash(rawHash), delta)
 	}
 	if len(c.workerHashes[worker]) == 0 {
 		delete(c.workerHashes, worker)
 	}
 }
 
-func (c *Cache) removeWorkerPlacementsLocked(worker WorkerKey, hash PrefixHash) {
+// removeWorkerPlacementsLocked 删除 worker 在 hash 上的全部 medium placement，
+// 并把被删除的 medium 记录到 delta，供 Layer E 生成精确的 HDEL 命令。
+func (c *Cache) removeWorkerPlacementsLocked(worker WorkerKey, hash PrefixHash, delta *StagedDelta) {
 	node := c.nodes[hash]
 	if node == nil {
+		// 反向索引残留但节点已不存在：清理索引即可，无需生成 Redis 删除命令，
+		// 因为对应的 node key 本来就不该存在。
 		delete(c.workerHashes[worker], hash)
 		return
 	}
 
+	var removed []string
 	for key := range node.Placements {
 		if key.Worker == worker {
+			removed = append(removed, key.Medium)
 			delete(node.Placements, key)
 		}
 	}
 	delete(c.workerHashes[worker], hash)
-	if len(node.Placements) == 0 {
+
+	nodeRemoved := len(node.Placements) == 0
+	if nodeRemoved {
 		delete(c.nodes, hash)
 	}
+	sort.Strings(removed)
+	delta.addDrop(hash, removed, nodeRemoved)
 }
 
 func prefixHashFromInt64(value *int64) *PrefixHash {
