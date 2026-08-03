@@ -2,9 +2,8 @@
 //
 // 消息分层：
 //
-//	Layer A（传输层，本包）：collector 当前写入带 type/event 的 typed envelope；
-//	  历史消息可能是扁平 KafkaKVEventMessage。本包兼容两种格式并保留原始 event，
-//	  由 Consumer 按 type 解码成对应的消息类型。
+//	Layer A（传输层，本包）：collector 写入带 type/event 的 typed envelope；
+//	  本包校验外层结构并保留原始 event，由 Consumer 按 type 解码成对应的消息类型。
 //	领域层（pkg/kvevent）：从 KafkaKVEventMessage.Payload 再解一层 msgpack，得到
 //	  SGLang 原生的 KVEventBatch = [ts, events, attn_dp_rank]。
 package events
@@ -91,28 +90,25 @@ func (e KafkaEngineMetricsEventMessage) Validate() error {
 	return nil
 }
 
-// DecodeMessage decodes the outer Kafka envelope and normalizes legacy flat KV
-// messages without decoding one event type as another.
+// DecodeMessage 从 Kafka record value 解码 collector 的 {type,event} typed
+// envelope。缺少任一外层字段均作为不可重试协议错误，不再兼容历史扁平消息。
 func DecodeMessage(value []byte) (KafkaEventEnvelope, error) {
 	var envelope KafkaEventEnvelope
 	if err := msgpack.Unmarshal(value, &envelope); err != nil {
 		return KafkaEventEnvelope{}, fmt.Errorf("decode transport envelope: %w", err)
 	}
-	if envelope.Type != "" || len(envelope.Event) > 0 {
-		if envelope.Type == "" {
-			return KafkaEventEnvelope{}, fmt.Errorf("typed transport envelope missing type")
-		}
-		if len(envelope.Event) == 0 {
-			return KafkaEventEnvelope{}, fmt.Errorf("typed transport envelope missing event")
-		}
-		switch envelope.Type {
-		case TypeKV, TypeEngineMetrics:
-			return envelope, nil
-		default:
-			return KafkaEventEnvelope{}, fmt.Errorf("unknown typed transport envelope type %q", envelope.Type)
-		}
+	if envelope.Type == "" {
+		return KafkaEventEnvelope{}, fmt.Errorf("typed transport envelope missing type")
 	}
-	return KafkaEventEnvelope{Type: TypeKV, Event: append([]byte(nil), value...)}, nil
+	if len(envelope.Event) == 0 {
+		return KafkaEventEnvelope{}, fmt.Errorf("typed transport envelope missing event")
+	}
+	switch envelope.Type {
+	case TypeKV, TypeEngineMetrics:
+		return envelope, nil
+	default:
+		return KafkaEventEnvelope{}, fmt.Errorf("unknown typed transport envelope type %q", envelope.Type)
+	}
 }
 
 // NormalizeTypedKVIdentity 把 collector 新协议中的 (cluster_name, pod_uid)

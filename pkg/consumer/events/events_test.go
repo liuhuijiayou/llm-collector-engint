@@ -19,23 +19,14 @@ func TestMessageValidate(t *testing.T) {
 	}
 }
 
-func TestDecodeMessageRoundTrip(t *testing.T) {
-	want := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv"), Sequence: 42, Payload: []byte("raw-batch")}
-	encoded, err := msgpack.Marshal(want)
+func TestDecodeMessageRejectsFlatKV(t *testing.T) {
+	flat := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv"), Sequence: 42, Payload: []byte("raw-batch")}
+	encoded, err := msgpack.Marshal(flat)
 	if err != nil {
-		t.Fatalf("encode transport envelope: %v", err)
-	}
-	got, err := DecodeMessage(encoded)
-	if err != nil {
-		t.Fatalf("decode transport envelope: %v", err)
-	}
-	var decoded KafkaKVEventMessage
-	if err := msgpack.Unmarshal(got.Event, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeKV || decoded.InstanceName != want.InstanceName || decoded.Sequence != want.Sequence ||
-		string(decoded.Topic) != string(want.Topic) || string(decoded.Payload) != string(want.Payload) {
-		t.Fatalf("round trip mismatch: got %+v want %+v", decoded, want)
+	if _, err := DecodeMessage(encoded); err == nil {
+		t.Fatal("flat KV message accepted")
 	}
 	if _, err := DecodeMessage([]byte("\xc1")); err == nil {
 		t.Fatal("invalid msgpack accepted")

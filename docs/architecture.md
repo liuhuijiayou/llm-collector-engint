@@ -22,7 +22,7 @@ Lucario **不直接连接推理引擎**。SGLang 推理引擎先通过 ZMQ PUB �
 - 通过 Kubernetes 服务发现识别引擎实例和各 DP rank 的 KV Event ZMQ endpoint；
 - 按 `(InstanceName, DPRank)` 建立 ZMQ SUB，接收 `[topic, sequence, payload]` 三帧消息；
 - 只解析帧结构和 8 字节大端序 `sequence`，不解码或修改 SGLang 原生 `KVEventBatch` payload；
-- 附加 `instance_name`，以实例名作为 Kafka message key，保证同一实例进入同一 partition；
+- 附加 `cluster_name` 与 `pod_uid`；Kafka SDK 按 `pod_uid` 选择 partition，保证同一 Pod 的消息进入同一 partition；
 - 在实例退出、重启、配置变化或消息超限等场景合成 `AllBlocksCleared` 清理事件。
 
 ## 2. 总体拓扑
@@ -34,8 +34,8 @@ SGLang Inference Engine
         ▼
 llm-engine-collector
   ├── ZMQ SUB 首次消费
-  ├── 附加 instance_name，保留原始 payload
-  └── Kafka Producer（message key = instance_name）
+  ├── 附加 cluster_name / pod_uid，保留原始 payload
+  └── Kafka Producer（按 pod_uid 选择 partition）
         │
         ▼
 Kafka KV Events ────────────────► Lucario 当前 leader
@@ -62,7 +62,7 @@ Redis ◄─► snapshot + cursor ───────┤
 
 | Layer | 包 | 当前职责 |
 | --- | --- | --- |
-| A: Kafka Ingress | `pkg/consumer`、`pkg/consumer/events` | 从 collector 写入的 Kafka topic 拉取 record；解码并校验 msgpack 信封，依据透传的 ZMQ `Topic` 路由 |
+| A: Kafka Ingress | `pkg/consumer`、`pkg/consumer/events` | 从 collector 写入的 Kafka topic 拉取 record；严格解码 typed msgpack 信封，按顶层 `type` 路由，并将 cluster/pod 身份归一化为内部 `InstanceName` |
 | B: Decode & Normalize | `pkg/kvevent` | 从信封 `Payload` 再解一层 msgpack，得到 SGLang 原生 `KVEventBatch` |
 | C: Sequence Cursor | `pkg/cursor` | 按 `(InstanceName, AttnDPRank)` 去重、判断连续性、识别 gap、stale 和 clear barrier |
 | D: In-memory Index | `pkg/kvcache` | 原子维护 PrefixHash 正向节点索引和 worker 反向索引，提供最长连续前缀匹配 |
@@ -80,22 +80,18 @@ SGLang ZMQ multipart
 └── frame[2] payload（原生 msgpack KVEventBatch）
 ```
 
-collector 把三帧整理为 `KafkaKVEventMessage(instance_name, topic, sequence, payload)`；其中 `payload` 不透明透传，由 Lucario 的 Layer B 解码为 `KVEventBatch(ts, events, attn_dp_rank)`，再得到 `BlockStored`、`BlockRemoved` 或 `AllBlocksCleared`。
+collector 把三帧整理为 typed KV event：`{type:"kv", event:{cluster_name,pod_uid,topic,sequence,payload}}`。Layer A 将 `(cluster_name,pod_uid)` 编码成下游沿用的内部 `InstanceName`；其中 `payload` 仍不透明透传，由 Layer B 解码为 `KVEventBatch(ts, events, attn_dp_rank)`，再得到 `BlockStored`、`BlockRemoved` 或 `AllBlocksCleared`。
 
-### 3.2 Kafka 信封兼容性
+### 3.2 Kafka typed envelope
 
-Lucario Layer A 当前同时兼容 collector typed envelope 和历史扁平 KV record：
+Lucario Layer A 只接受包含完整 `type/event` 的 typed envelope：
 
 ```text
-llm-engine-collector 当前生产：
-KafkaKVEnvelope{type: "kv", event: KafkaKVEventMessage{...}}
-
-Lucario Layer A 同时支持：
-1. KafkaKVEnvelope{type, event}                              // collector 当前格式
-2. KafkaKVEventMessage{instance_name, topic, sequence, payload} // 历史扁平格式
+KafkaKVEnvelope{type: "kv", event: {cluster_name,pod_uid,topic,sequence,payload}}
+KafkaKVEnvelope{type: "engine_metrics", event: {...}}
 ```
 
-`events.DecodeMessage` 先探测 `type/event` 外层：`type="kv"` 解出内层 `KafkaKVEventMessage`；`type="engine_metrics"` 保留内层 event 的原始 msgpack 并路由到 Metrics handler；没有外层字段时回退解码旧扁平 KV。typed envelope 的 `type` 优先于内层 ZMQ `Topic`，未知 type 或不完整外层信封按不可重试协议错误 `Drop`。
+`events.DecodeMessage` 严格校验 `type/event` 外层：`type="kv"` 解出内层 KV event 并规范化实例身份；`type="engine_metrics"` 保留内层 event 的原始 msgpack 并路由到 Metrics handler。Kafka 路由只由顶层 `type` 决定，透传的 ZMQ `Topic` 不参与分派；缺少外层字段、未知 type 或损坏 MsgPack 按不可重试协议错误 `Drop`。历史 typed KV 的 `event.instance_name` 暂时仍可被 Layer A 接受，但无 `type/event` 的历史扁平格式已废弃。
 
 每个 `(InstanceName, AttnDPRank)` 有独立游标，状态为：
 
@@ -236,7 +232,7 @@ Catch-up 不使用 offset lag，因为底层 Kafka 封装不暴露 high watermar
 
 - HTTP `/v1` 与 gRPC 业务接口尚未实现，`MatchPrefix` 还不能被远端调用。
 - Metrics service 仍为空实现。
-- Layer A 已兼容 collector typed envelope 与历史扁平 KV；后续协议变更仍需用跨仓库契约测试保持一致。
+- Layer A 严格接受 collector typed envelope，并保留历史 typed KV 的 `instance_name` 兼容；后续协议变更仍需用跨仓库契约测试保持一致。
 - Redis leader epoch 只有观测接口，没有 fencing；正确性主要依赖 lease deadline、稳定 Kafka group 和提交前二次检查。
 - 当前 KV mutation 使用全局 `mutationMu` 串行，吞吐扩展前需要重新验证跨 worker 并发下的 Redis 与游标提交顺序。
 - Redis 节点 Hash 和 worker Set 尚未二次分片，超大 key 需要依赖观测后再确定拆分策略。
@@ -245,6 +241,7 @@ Catch-up 不使用 offset lag，因为底层 Kafka 封装不暴露 high watermar
 ## 10. 专题文档
 
 - [Kafka 事件契约](kafka-events.md)
+- [Layer A / B 消息解码说明](layer-a-b-kafka-decode.html)
 - [Layer D：内存 Apply 与索引](layer-d-sharded-apply-workers.md)
 - [Layer E：Redis Sink](layer-e-redis-sink.md)
 - [Layer F：恢复与观测](layer-f-recovery-observation.md)

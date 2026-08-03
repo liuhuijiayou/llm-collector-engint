@@ -266,7 +266,7 @@
         <p class="lead">Lucario 不直接连接推理引擎。SGLang 先通过 ZMQ PUB 产生 KV Cache 事件，<code>llm-engine-collector</code> 通过 ZMQ SUB 首次消费、补充实例元数据并生产到 Kafka，Lucario 再从 Kafka 间接消费所需事件。</p>
         <div class="callout"><strong>数据角色：</strong>推理引擎是原始事件生产者，collector 是 Kafka Producer；对 Lucario 而言，Kafka 是可重放的持久化输入和恢复事实源。Redis 仅是 Lucario 自用 snapshot，在线查询只读取进程内索引。</div>
         <div class="status-grid">
-          <div class="status done"><strong><span class="badge done">已实现</span>KV Cache A→F</strong>解码、序列校验、内存索引、Redis Sink、恢复与 Kafka 追平已接入主流程，并兼容 collector typed envelope 与历史扁平 KV。</div>
+          <div class="status done"><strong><span class="badge done">已实现</span>KV Cache A→F</strong>解码、序列校验、内存索引、Redis Sink、恢复与 Kafka 追平已接入主流程；Layer A 严格接受 collector typed envelope。</div>
           <div class="status done"><strong><span class="badge done">已实现</span>Discovery</strong>监听多个 Kubernetes 集群，维护当前推理实例列表。</div>
           <div class="status pending"><strong><span class="badge pending">未暴露</span>业务查询 API</strong><code>MatchPrefix</code> 已在包内实现，但 HTTP `/v1` 与 gRPC RPC 尚未实现。</div>
           <div class="status pending"><strong><span class="badge pending">占位</span>Metrics</strong>collector 可生产 engine_metrics；Lucario 已能识别和路由，但领域 handler 仍为空实现。</div>
@@ -278,8 +278,8 @@
         <div class="architecture" role="img" aria-label="Lucario 总体架构图">
           <div class="sources">
             <div class="node"><strong>1 · SGLang ZMQ PUB</strong><code>[topic, sequence, payload]</code></div>
-            <div class="node"><strong>2 · llm-engine-collector</strong>ZMQ SUB 首次消费；附加 instance_name；不解码 payload</div>
-            <div class="node"><strong>3 · Kafka</strong>collector 以 instance_name 为 key 生产消息</div>
+            <div class="node"><strong>2 · llm-engine-collector</strong>ZMQ SUB 首次消费；附加 cluster_name / pod_uid；不解码 payload</div>
+            <div class="node"><strong>3 · Kafka</strong>SDK 按 pod_uid 选择 partition</div>
             <div class="node"><strong>Kubernetes API</strong>Lucario 本地 Discovery 实例列表</div>
             <div class="node"><strong>Redis</strong>leader lease 与恢复 snapshot</div>
           </div>
@@ -304,7 +304,7 @@
           <table>
             <thead><tr><th>层</th><th>主要包</th><th>职责</th></tr></thead>
             <tbody>
-              <tr><td>A · Kafka Ingress</td><td><code>pkg/consumer</code></td><td>从 collector 写入的 Kafka topic 拉取 record，解码信封，依据透传的 ZMQ Topic 路由，并控制重试与 offset 提交。</td></tr>
+              <tr><td>A · Kafka Ingress</td><td><code>pkg/consumer</code></td><td>从 collector 写入的 Kafka topic 拉取 record，严格解码 typed 信封，按顶层 type 路由，规范化 cluster/pod 身份，并控制重试与 offset 提交。</td></tr>
               <tr><td>B · Decode</td><td><code>pkg/kvevent</code></td><td>从 Payload 解码 SGLang 原生 <code>KVEventBatch</code>。</td></tr>
               <tr><td>C · Cursor</td><td><code>pkg/cursor</code></td><td>按 instance/rank 判断连续性、重复、gap、stale 与 clear barrier。</td></tr>
               <tr><td>D · Memory</td><td><code>pkg/kvcache</code></td><td>原子维护 PrefixHash 节点和 worker 反向索引，提供最长连续前缀匹配。</td></tr>
@@ -317,16 +317,16 @@
         <h3>事件结构</h3>
         <div class="flow">
           <div class="flow-step"><strong>SGLang</strong><span>ZMQ PUB 三帧</span></div><div class="flow-arrow">→</div>
-          <div class="flow-step"><strong>Collector</strong><span>ZMQ SUB + instance</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Collector</strong><span>ZMQ SUB + cluster/pod</span></div><div class="flow-arrow">→</div>
           <div class="flow-step"><strong>Kafka</strong><span>msgpack record</span></div><div class="flow-arrow">→</div>
-          <div class="flow-step"><strong>KV Message</strong><span>topic / sequence / payload</span></div><div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>KV Message</strong><span>cluster / pod / sequence / payload</span></div><div class="flow-arrow">→</div>
           <div class="flow-step"><strong>KVEventBatch</strong><span>ts / events / rank</span></div><div class="flow-arrow">→</div>
           <div class="flow-step"><strong>领域事件</strong><span>Store / Remove / Clear</span></div>
         </div>
         <p>collector 不解码 <code>payload</code>；Lucario 的 Layer B 才负责把它解析为 SGLang 原生 <code>KVEventBatch</code>。</p>
 
-        <h3>Kafka 信封兼容性</h3>
-        <div class="callout"><strong>双格式兼容已实现：</strong>Layer A 优先识别 collector 的 <code>KafkaKVEnvelope{type, event}</code>，并在没有外层字段时回退解码历史扁平 <code>KafkaKVEventMessage</code>。<code>type="kv"</code> 解出 KV message；<code>type="engine_metrics"</code> 保留 event 原始 msgpack 并路由到 Metrics handler；未知 type 或残缺外层信封会被 Drop。</div>
+        <h3>Kafka typed envelope</h3>
+        <div class="callout"><strong>严格 typed envelope：</strong>Layer A 只接受 collector 的 <code>KafkaKVEnvelope{type, event}</code>。<code>type="kv"</code> 解出 KV message，并将 cluster/pod 身份规范化为内部 InstanceName；<code>type="engine_metrics"</code> 保留 event 原始 msgpack 并路由到 Metrics handler。未知 type、残缺外层信封或已废弃的扁平消息会被 Drop。</div>
 
         <h3>Sequence Cursor</h3>
         <ul>
@@ -440,7 +440,7 @@
         <div class="limits-grid">
           <div class="limit"><strong>业务 API</strong>HTTP `/v1` 和 gRPC RPC 尚未实现。</div>
           <div class="limit"><strong>Metrics</strong>领域 service 仍为空实现。</div>
-          <div class="limit"><strong>Kafka 契约演进</strong>typed 与 legacy 已兼容；后续变更仍需保持跨仓库契约测试。</div>
+          <div class="limit"><strong>Kafka 契约演进</strong>仅接受 typed envelope，并暂时兼容历史 typed KV 身份字段；后续变更仍需保持跨仓库契约测试。</div>
           <div class="limit"><strong>Leader fencing</strong>epoch 只有观测接口，未参与写入阻断。</div>
           <div class="limit"><strong>变更并发</strong>全局 mutation mutex 限制写吞吐。</div>
           <div class="limit"><strong>Redis Big Key</strong>节点 Hash 和 worker Set 尚未二次分片。</div>
@@ -453,6 +453,7 @@
         <div class="docs">
           <a href="architecture.md">Markdown 总架构</a>
           <a href="llm-engine-collector-kafka-event.html">Kafka 消息协议（HTML）</a>
+          <a href="layer-a-b-kafka-decode.html">Layer A / B 解码说明</a>
           <a href="kafka-events.md">Kafka 事件契约</a>
           <a href="layer-d-sharded-apply-workers.md">Layer D</a>
           <a href="layer-e-redis-sink.md">Layer E</a>
