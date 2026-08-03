@@ -197,6 +197,9 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
 			return preparedEvent{dropErr: fmt.Errorf("decode kv event: %w", err)}
 		}
+		if err := events.NormalizeTypedKVIdentity(&msg); err != nil {
+			return preparedEvent{dropErr: err}
+		}
 		if err := msg.Validate(); err != nil {
 			return preparedEvent{dropErr: err}
 		}

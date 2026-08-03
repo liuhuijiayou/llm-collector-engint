@@ -1,6 +1,7 @@
 package events
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -42,8 +43,14 @@ func TestDecodeMessageRoundTrip(t *testing.T) {
 }
 
 func TestDecodeCollectorTypedKVEnvelope(t *testing.T) {
-	want := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv-events"), Sequence: 42, Payload: []byte("raw-batch")}
-	encoded, err := msgpack.Marshal(map[string]any{"type": TypeKV, "event": want})
+	event := KafkaKVEventMessage{
+		ClusterName: "cluster-a",
+		PodUID:      "8db7d372-0c11-4f84-a744-cadcda35a4d0",
+		Topic:       []byte("kv-events"),
+		Sequence:    42,
+		Payload:     []byte("raw-batch"),
+	}
+	encoded, err := msgpack.Marshal(map[string]any{"type": TypeKV, "event": event})
 	if err != nil {
 		t.Fatalf("encode typed kv envelope: %v", err)
 	}
@@ -55,9 +62,69 @@ func TestDecodeCollectorTypedKVEnvelope(t *testing.T) {
 	if err := msgpack.Unmarshal(got.Event, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeKV || decoded.InstanceName != want.InstanceName || decoded.Sequence != want.Sequence ||
-		string(decoded.Topic) != string(want.Topic) || string(decoded.Payload) != string(want.Payload) {
-		t.Fatalf("typed kv mismatch: got %+v want %+v", decoded, want)
+	if err := NormalizeTypedKVIdentity(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	wantInstanceName := "v2.Y2x1c3Rlci1h.OGRiN2QzNzItMGMxMS00Zjg0LWE3NDQtY2FkY2RhMzVhNGQw"
+	if got.Type != TypeKV || decoded.InstanceName != wantInstanceName || decoded.ClusterName != event.ClusterName || decoded.PodUID != event.PodUID ||
+		decoded.Sequence != event.Sequence || string(decoded.Topic) != string(event.Topic) ||
+		string(decoded.Payload) != string(event.Payload) {
+		t.Fatalf("typed kv mismatch: got %+v", decoded)
+	}
+	if strings.Contains(decoded.InstanceName, "|") {
+		t.Fatalf("normalized instance name contains kvsink separator: %q", decoded.InstanceName)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("normalized typed KV rejected by Layer A validation: %v", err)
+	}
+}
+
+func TestDecodeLegacyTypedKVEnvelopeKeepsInstanceName(t *testing.T) {
+	event := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv-events"), Sequence: 42, Payload: []byte("raw-batch")}
+	encoded, err := msgpack.Marshal(map[string]any{"type": TypeKV, "event": event})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded KafkaKVEventMessage
+	if err := msgpack.Unmarshal(got.Event, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := NormalizeTypedKVIdentity(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.InstanceName != event.InstanceName {
+		t.Fatalf("legacy typed KV instance = %q, want %q", decoded.InstanceName, event.InstanceName)
+	}
+}
+
+func TestDecodeTypedKVNewIdentityOverridesLegacyIdentity(t *testing.T) {
+	event := KafkaKVEventMessage{
+		InstanceName: "legacy-engine",
+		ClusterName:  "cluster-a",
+		PodUID:       "uid-a",
+		Payload:      []byte("batch"),
+	}
+	encoded, err := msgpack.Marshal(map[string]any{"type": TypeKV, "event": event})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeMessage(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded KafkaKVEventMessage
+	if err := msgpack.Unmarshal(got.Event, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := NormalizeTypedKVIdentity(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.InstanceName != "v2.Y2x1c3Rlci1h.dWlkLWE" {
+		t.Fatalf("normalized instance = %q", decoded.InstanceName)
 	}
 }
 

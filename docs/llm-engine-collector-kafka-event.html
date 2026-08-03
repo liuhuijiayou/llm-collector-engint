@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>llm-engine-collector Kafka 消息协议</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --text: #172033;
+      --muted: #5e6a7d;
+      --line: #dbe3ee;
+      --brand: #3858d6;
+      --brand-soft: #edf1ff;
+      --green: #16825d;
+      --green-soft: #e9f8f1;
+      --amber: #9a6500;
+      --amber-soft: #fff6df;
+      --shadow: 0 12px 32px rgba(25, 42, 76, 0.08);
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.72 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    a { color: var(--brand); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      padding: 0.14em 0.38em;
+      border-radius: 5px;
+      background: var(--brand-soft);
+      color: #2944aa;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    pre {
+      overflow-x: auto;
+      margin: 16px 0;
+      padding: 18px 20px;
+      border: 1px solid #ccd7f4;
+      border-radius: 12px;
+      background: #172033;
+      color: #e8edff;
+      line-height: 1.6;
+    }
+    pre code { padding: 0; background: transparent; color: inherit; font-size: 13px; }
+    .page {
+      display: grid;
+      grid-template-columns: 250px minmax(0, 960px);
+      gap: 28px;
+      width: min(1260px, calc(100% - 40px));
+      margin: 28px auto 64px;
+      align-items: start;
+    }
+    .toc {
+      position: sticky;
+      top: 24px;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .toc strong { display: block; margin-bottom: 10px; font-size: 14px; }
+    .toc a {
+      display: block;
+      padding: 5px 8px;
+      border-radius: 7px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .toc a:hover { background: var(--brand-soft); color: var(--brand); text-decoration: none; }
+    .toc .back {
+      margin-top: 14px;
+      padding-top: 13px;
+      border-top: 1px solid var(--line);
+      color: var(--brand);
+    }
+    main { min-width: 0; }
+    .hero, section {
+      margin-bottom: 22px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: 42px 44px;
+      background: linear-gradient(135deg, #253c9f 0%, #4568e8 58%, #6287f5 100%);
+      color: #fff;
+    }
+    .hero::after {
+      position: absolute;
+      right: -70px;
+      bottom: -100px;
+      width: 300px;
+      height: 300px;
+      border: 48px solid rgba(255,255,255,.09);
+      border-radius: 50%;
+      content: "";
+    }
+    .eyebrow {
+      margin: 0 0 7px;
+      color: rgba(255,255,255,.72);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    .hero h1 { position: relative; z-index: 1; margin: 0 0 10px; font-size: clamp(28px, 4vw, 42px); line-height: 1.2; }
+    .hero p { position: relative; z-index: 1; max-width: 720px; margin: 0; color: rgba(255,255,255,.86); font-size: 16px; }
+    .hero .meta { margin-top: 22px; font-size: 13px; }
+    section { padding: 30px 34px; scroll-margin-top: 20px; }
+    h2 { margin: 0 0 18px; font-size: 23px; line-height: 1.35; }
+    h3 { margin: 28px 0 10px; font-size: 17px; }
+    p { margin: 10px 0; }
+    ul { padding-left: 22px; }
+    li + li { margin-top: 6px; }
+    .lead { color: var(--muted); font-size: 16px; }
+    .callout {
+      margin: 18px 0;
+      padding: 15px 17px;
+      border-left: 4px solid var(--brand);
+      border-radius: 8px;
+      background: var(--brand-soft);
+    }
+    .callout.warning { border-left-color: var(--amber); background: var(--amber-soft); }
+    .type-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .type-card {
+      padding: 17px 18px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface-soft);
+    }
+    .type-card strong { display: block; margin-bottom: 5px; }
+    .badge {
+      display: inline-block;
+      margin-right: 7px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--green-soft);
+      color: var(--green);
+      font-size: 11px;
+      font-weight: 700;
+      vertical-align: 1px;
+    }
+    .flow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: stretch;
+      margin: 18px 0;
+    }
+    .flow-step {
+      flex: 1 1 150px;
+      min-width: 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      text-align: center;
+    }
+    .flow-step span { display: block; color: var(--muted); font-size: 12px; }
+    .flow-arrow { align-self: center; color: var(--brand); font-weight: 700; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: var(--surface-soft); color: var(--muted); font-weight: 700; }
+    tr:last-child td { border-bottom: 0; }
+    footer { padding: 10px 4px; color: var(--muted); text-align: center; font-size: 12px; }
+
+    @media (max-width: 900px) {
+      .page { grid-template-columns: 1fr; width: min(100% - 24px, 960px); margin-top: 12px; }
+      .toc { position: static; }
+      .toc nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .toc .back { grid-column: 1 / -1; }
+    }
+    @media (max-width: 620px) {
+      .hero { padding: 30px 24px; }
+      section { padding: 24px 20px; }
+      .type-grid, .toc nav { grid-template-columns: 1fr; }
+      .flow-arrow { display: none; }
+    }
+    @media print {
+      body { background: #fff; }
+      .page { display: block; width: 100%; margin: 0; }
+      .toc { display: none; }
+      .hero, section { break-inside: avoid; box-shadow: none; }
+      .hero { background: #3858d6 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <aside class="toc" aria-label="文档目录">
+      <strong>协议目录</strong>
+      <nav>
+        <a href="#overview">1. 协议概览</a>
+        <a href="#kv-event">2. KV 事件</a>
+        <a href="#metrics">3. 引擎指标</a>
+        <a href="#partition">4. Partition Selector</a>
+        <a href="#dispatch">5. 消费端分派</a>
+        <a class="back" href="architecture.html">← 返回总体架构</a>
+      </nav>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <div class="eyebrow">Kafka Protocol</div>
+        <h1>llm-engine-collector<br>Kafka 消息协议</h1>
+        <p>同一 Kafka topic 中 KV Cache 事件与引擎指标的 MsgPack 信封格式、分区规则和消费端分派约定。</p>
+        <div class="meta">协议说明 · 更新日期：2026-08-03</div>
+      </header>
+
+      <section id="overview">
+        <h2>1. 协议概览</h2>
+        <p class="lead">采集器通过同一个 <code>kafka.topic_id</code> 写入两类消息；内部 Kafka SDK 根据 kconf 将该逻辑 ID 解析为实际 Kafka 目标。</p>
+        <div class="flow" aria-label="消息编码和分派流程">
+          <div class="flow-step"><strong>采集器</strong><span>生成 KV 或指标事件</span></div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step"><strong>MsgPack 信封</strong><span>type + event</span></div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step"><strong>Kafka</strong><span>按 pod_uid 选择分区</span></div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step"><strong>消费端</strong><span>按 type 解码分派</span></div>
+        </div>
+        <div class="type-grid">
+          <div class="type-card"><strong><span class="badge">kv</span>KV 事件</strong>外层是事件信封，<code>event.payload</code> 内嵌 SGLang 原生 MsgPack <code>KVEventBatch</code>。</div>
+          <div class="type-card"><strong><span class="badge">engine_metrics</span>引擎指标</strong>携带一次指标抓取的状态、观测时间和各指标族样本。</div>
+        </div>
+        <div class="callout"><strong>编码约定：</strong>消息 value 使用 MsgPack 编码，顶层 <code>type</code> 区分消息类型。下文结构是 MsgPack map 的可读表示，不是 JSON。</div>
+      </section>
+
+      <section id="kv-event">
+        <h2>2. KV 事件</h2>
+        <pre><code>{
+  "type": "kv",
+  "event": {
+    "cluster_name": string,
+    "pod_uid": string,
+    "topic": bytes,
+    "sequence": uint64,
+    "payload": bytes
+  }
+}</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>字段</th><th>MsgPack 类型</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><code>type</code></td><td>string</td><td>固定为 <code>kv</code>。</td></tr>
+              <tr><td><code>event.cluster_name</code></td><td>string</td><td>采集器启动时读取的 <code>CLUSTER_NAME</code> 环境变量。</td></tr>
+              <tr><td><code>event.pod_uid</code></td><td>string</td><td>产生事件的 Pod UID。</td></tr>
+              <tr><td><code>event.topic</code></td><td>binary</td><td>引擎事件为 ZMQ 原始 topic；采集器生成的清理事件为空字节串，测试事件取 <code>test_mode.topic</code>。</td></tr>
+              <tr><td><code>event.sequence</code></td><td>uint64</td><td>引擎事件为 ZMQ 原始 sequence；实例生命周期清理事件固定为 0。</td></tr>
+              <tr><td><code>event.payload</code></td><td>binary</td><td>SGLang 原生格式的 MsgPack <code>KVEventBatch</code>；引擎事件原样转发，采集器也会生成同格式的测试与 <code>AllBlocksCleared</code> 事件。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout"><strong>二次解码：</strong><code>payload</code> 是嵌套的 MsgPack 数据。消费端应先解码外层信封，再将 <code>event.payload</code> 作为独立 MsgPack 数据解码。</div>
+        <p>外层信封不包含 DP rank 或“是否由采集器生成”的标记；DP rank 位于 <code>KVEventBatch</code> 内部。</p>
+      </section>
+
+      <section id="metrics">
+        <h2>3. 引擎指标</h2>
+        <pre><code>{
+  "type": "engine_metrics",
+  "event": {
+    "cluster_name": string,
+    "pod_uid": string,
+    "observed_at": string,
+    "status": string,
+    "metrics": {
+      &lt;metric_name&gt;: {
+        "type": string,
+        "samples": [
+          {
+            "value": float64,
+            "labels": {&lt;label_name&gt;: &lt;label_value&gt;},
+            "timestamp": int64  // 可选
+          }
+        ]
+      }
+    }
+  }
+}</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>字段</th><th>MsgPack 类型</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><code>type</code></td><td>string</td><td>固定为 <code>engine_metrics</code>。</td></tr>
+              <tr><td><code>event.cluster_name</code></td><td>string</td><td>采集器启动时读取的 <code>CLUSTER_NAME</code> 环境变量。</td></tr>
+              <tr><td><code>event.pod_uid</code></td><td>string</td><td>被采集的 Pod UID。</td></tr>
+              <tr><td><code>event.observed_at</code></td><td>string</td><td>HTTP 请求得到响应或失败时记录的观测时间，UTC，格式为 <code>YYYY-MM-DDTHH:mm:ss.SSSZ</code>。</td></tr>
+              <tr><td><code>event.status</code></td><td>string</td><td><code>scraped</code>、<code>partial_scraped</code> 或 <code>failed</code>。</td></tr>
+              <tr><td><code>event.metrics</code></td><td>map</td><td>指标名到指标族的映射；采集失败时为空 map。</td></tr>
+              <tr><td><code>event.metrics.*.type</code></td><td>string</td><td><code>gauge</code>、<code>counter</code> 或 <code>untyped</code>。</td></tr>
+              <tr><td><code>event.metrics.*.samples</code></td><td>array</td><td>指标族中的样本列表。</td></tr>
+              <tr><td><code>event.metrics.*.samples[].value</code></td><td>float64</td><td>样本值。</td></tr>
+              <tr><td><code>event.metrics.*.samples[].labels</code></td><td>map[string]string</td><td>样本标签。</td></tr>
+              <tr><td><code>event.metrics.*.samples[].timestamp</code></td><td>int64，可选</td><td>Prometheus 样本时间戳，Unix 毫秒；源数据无时间戳时不编码该字段。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>抓取状态</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>状态</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><code>scraped</code></td><td>请求成功，响应中出现的目标指标族均解析成功；响应不含目标指标时也属于此状态。</td></tr>
+              <tr><td><code>partial_scraped</code></td><td>至少一个目标指标族解析成功，同时至少一个解析失败或类型不受支持。</td></tr>
+              <tr><td><code>failed</code></td><td>请求失败、HTTP 状态码非 200、响应读取失败，或响应中出现的目标指标族全部解析失败。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>采集失败原因只用于采集器日志和 Prometheus 指标，不包含在 Kafka 消息中。</p>
+      </section>
+
+      <section id="partition">
+        <h2>4. Partition Selector</h2>
+        <p>内部 SDK 对 <code>pod_uid</code> 执行 MurmurHash2（seed 为 0）并据此选择 partition。因此，在同一实际 topic 的 partition 列表不变时，同一 Pod UID 的消息进入同一 partition。</p>
+        <ul>
+          <li><code>cluster_name</code> 和消息 <code>type</code> 不参与 partition 选择。</li>
+          <li>单条编码后的 value 不能超过 <code>kafka.max_message_bytes</code>。</li>
+          <li>超限消息不会提交给 Kafka SDK。</li>
+        </ul>
+      </section>
+
+      <section id="dispatch">
+        <h2>5. 消费端分派</h2>
+        <p>消费端先从 MsgPack value 读取顶层 <code>type</code>：</p>
+        <div class="type-grid">
+          <div class="type-card"><strong><code>kv</code></strong>按 KV 事件信封解码，并对 <code>event.payload</code> 再做一次 MsgPack 解码。</div>
+          <div class="type-card"><strong><code>engine_metrics</code></strong>按引擎指标信封解码。</div>
+        </div>
+        <div class="callout warning"><strong>版本约束：</strong>当前消息没有 schema version；字段名和结构以本文描述的 MsgPack map 为准。</div>
+      </section>
+
+      <footer>Lucario Docs · llm-engine-collector Kafka Protocol</footer>
+    </main>
+  </div>
+</body>
+</html>

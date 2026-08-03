@@ -10,6 +10,7 @@
 package events
 
 import (
+	"encoding/base64"
 	"fmt"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -43,10 +44,10 @@ type Result struct {
 // KafkaKVEventMessage 是 Layer A 传输信封（msgpack 编码），与生产端契约一一对应。
 // collector 不解析/修改 Payload，直接透传给 Kafka，由消费端（Lucario）负责解码。
 type KafkaKVEventMessage struct {
-	// InstanceName —— 推理引擎实例名称（通常为 Pod 名称），标识这条 KV Event 来自哪个引擎实例。
+	// InstanceName —— Lucario 内部使用的 KV 流身份。历史消息直接携带该字段；
+	// 新 typed KV 消息由 Layer A 根据 ClusterName 和 PodUID 规范化生成。
 	InstanceName string `msgpack:"instance_name"`
-	// ClusterName and PodUID identify engine_metrics producers. KV messages
-	// continue to use InstanceName for their existing domain pipeline.
+	// ClusterName 和 PodUID 是 collector 新协议中 KV 与 engine_metrics 共用的实例身份。
 	ClusterName string `msgpack:"cluster_name"`
 	PodUID      string `msgpack:"pod_uid"`
 	// Topic —— ZMQ 层订阅的主题过滤器（如 "kv" 或空），注意不是 Kafka topic。
@@ -112,6 +113,27 @@ func DecodeMessage(value []byte) (KafkaEventEnvelope, error) {
 		}
 	}
 	return KafkaEventEnvelope{Type: TypeKV, Event: append([]byte(nil), value...)}, nil
+}
+
+// NormalizeTypedKVIdentity 把 collector 新协议中的 (cluster_name, pod_uid)
+// 转换成下游沿用的 InstanceName。Raw URL-safe Base64 的字母表不包含 kvsink
+// 使用的字段分隔符 "|"，也避免直接拼接造成身份碰撞。
+//
+// 历史 typed KV 只有 instance_name 时保持原值。新旧字段同时存在时，以新协议
+// 身份为准，使同一 (cluster_name, pod_uid) 始终得到相同的内部流身份。
+func NormalizeTypedKVIdentity(msg *KafkaKVEventMessage) error {
+	hasCluster := msg.ClusterName != ""
+	hasPodUID := msg.PodUID != ""
+	if hasCluster != hasPodUID {
+		return fmt.Errorf("typed kv event must contain both cluster_name and pod_uid")
+	}
+	if !hasCluster {
+		return nil
+	}
+
+	encode := base64.RawURLEncoding.EncodeToString
+	msg.InstanceName = "v2." + encode([]byte(msg.ClusterName)) + "." + encode([]byte(msg.PodUID))
+	return nil
 }
 
 // Validate 校验 Layer A 传输层不变量。Payload 的语义由 Layer B 校验，这里不做。

@@ -136,8 +136,20 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 		"typed kv empty payload": mustEncodeValue(t, map[string]any{
 			"type": events.TypeKV, "event": events.KafkaKVEventMessage{InstanceName: "engine-1"},
 		}),
+		"typed kv missing pod_uid": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": map[string]any{"cluster_name": "cluster-a", "payload": []byte("batch")},
+		}),
+		"typed kv missing cluster_name": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": map[string]any{"pod_uid": "uid-a", "payload": []byte("batch")},
+		}),
+		"malformed typed kv": mustEncodeValue(t, map[string]any{
+			"type": events.TypeKV, "event": "not-an-object",
+		}),
 		"typed metrics missing identity": mustEncodeValue(t, map[string]any{
 			"type": events.TypeEngineMetrics, "event": map[string]any{"status": "ok"},
+		}),
+		"malformed typed metrics": mustEncodeValue(t, map[string]any{
+			"type": events.TypeEngineMetrics, "event": "not-an-object",
 		}),
 	} {
 		if err := c.Dispatch(value); err == nil {
@@ -190,11 +202,15 @@ func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
 }
 
 func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
+	var gotKV events.KafkaKVEventMessage
 	var gotMetrics events.KafkaEngineMetricsEventMessage
 	c := &Consumer{
 		stop:     make(chan struct{}),
 		isLeader: func() bool { return true },
-		handleKV: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+		handleKV: func(msg events.KafkaKVEventMessage, _ bool) events.Result {
+			gotKV = msg
+			return events.Result{Disposition: events.Ack}
+		},
 		handleMetrics: func(msg events.KafkaEngineMetricsEventMessage, _ bool) events.Result {
 			gotMetrics = msg
 			return events.Result{Disposition: events.Ack}
@@ -203,9 +219,10 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	kv := c.prepare(mustEncodeValue(t, map[string]any{
 		"type": events.TypeKV,
 		"event": events.KafkaKVEventMessage{
-			InstanceName: "engine-1",
-			Topic:        []byte("kv-events"),
-			Payload:      []byte("batch"),
+			ClusterName: "cluster-a",
+			PodUID:      "uid-a",
+			Topic:       []byte("kv-events"),
+			Payload:     []byte("batch"),
 		},
 	}))
 	metrics := c.prepare(mustEncodeValue(t, map[string]any{
@@ -223,6 +240,10 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	}
 	if metrics.dropErr != nil || metrics.typeName != events.TypeEngineMetrics {
 		t.Fatalf("typed metrics prepare = %q, %v", metrics.typeName, metrics.dropErr)
+	}
+	kv.handle()
+	if gotKV.InstanceName != "v2.Y2x1c3Rlci1h.dWlkLWE" {
+		t.Fatalf("normalized KV identity = %q", gotKV.InstanceName)
 	}
 	metrics.handle()
 	if gotMetrics.ClusterName != "cluster-a" || gotMetrics.PodUID != "uid-a" || gotMetrics.Status != "ok" {
