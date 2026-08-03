@@ -1,0 +1,217 @@
+package enginemetrics
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
+	"github.com/alicebob/miniredis/v2"
+	goredis "github.com/go-redis/redis/v7"
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+type staticDiscovery struct {
+	instance discovery.Instance
+}
+
+func (d staticDiscovery) GetInstance(clusterName, podUID string) (discovery.Instance, bool) {
+	return d.instance, clusterName == d.instance.ClusterName && podUID == d.instance.PodUID
+}
+
+func (d staticDiscovery) ListInstances(model, _ string) []discovery.Instance {
+	if model != d.instance.ModelName {
+		return nil
+	}
+	return []discovery.Instance{d.instance}
+}
+
+func TestCurrentKeepsNewestObservation(t *testing.T) {
+	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a", PodName: "pod-a"}
+	svc := &Service{
+		discovery: staticDiscovery{instance: instance},
+		retention: time.Hour,
+		current:   make(map[discovery.InstanceKey]Snapshot),
+		now:       func() time.Time { return now },
+	}
+	family := map[string]events.MetricFamily{
+		"sglang:load0": {Type: "gauge", Samples: []events.MetricSample{{Value: math.Inf(1)}}},
+	}
+	handleEvent(t, svc, events.MetricsEvent{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano), Status: "ok", Metrics: family,
+	})
+	handleEvent(t, svc, events.MetricsEvent{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano), Status: "old",
+	})
+
+	current := svc.Current("model-a", 15*time.Second)
+	if len(current) != 1 || current[0].Status != "ok" || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {
+		t.Fatalf("Current() = %+v", current)
+	}
+	if got := svc.Current("model-a", 500*time.Millisecond); len(got) != 0 {
+		t.Fatalf("stale Current() = %+v", got)
+	}
+}
+
+func TestFutureObservationUsesLucarioTime(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a"}
+	svc := &Service{
+		discovery: staticDiscovery{instance: instance},
+		retention: time.Hour,
+		current:   make(map[discovery.InstanceKey]Snapshot),
+		now:       func() time.Time { return now },
+	}
+	handleEvent(t, svc, events.MetricsEvent{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(time.Hour).Format(time.RFC3339Nano),
+	})
+	current := svc.Current("model-a", time.Second)
+	if len(current) != 1 || current[0].ObservedMs != now.UnixMilli() {
+		t.Fatalf("Current() = %+v", current)
+	}
+}
+
+func TestCurrentDoesNotUseRedisRetention(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a"}
+	svc := &Service{
+		discovery: staticDiscovery{instance: instance},
+		retention: time.Second,
+		current:   make(map[discovery.InstanceKey]Snapshot),
+		now:       func() time.Time { return now },
+	}
+	handleEvent(t, svc, events.MetricsEvent{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano),
+	})
+	if current := svc.Current("model-a", time.Minute); len(current) != 1 {
+		t.Fatalf("Current() = %+v", current)
+	}
+}
+
+func TestCleanupRemovesOnlyUndiscoveredPods(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	live := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-live", ModelName: "model-a"}
+	liveKey := discovery.InstanceKey{ClusterName: live.ClusterName, PodUID: live.PodUID}
+	deletedKey := discovery.InstanceKey{ClusterName: "cluster-a", PodUID: "uid-deleted"}
+	svc := &Service{
+		discovery: staticDiscovery{instance: live},
+		current: map[discovery.InstanceKey]Snapshot{
+			liveKey:    {Instance: live, ObservedMs: now.Add(-time.Hour).UnixMilli()},
+			deletedKey: {Instance: discovery.Instance{ClusterName: deletedKey.ClusterName, PodUID: deletedKey.PodUID}, ObservedMs: now.UnixMilli()},
+		},
+	}
+	svc.cleanupUndiscovered()
+	if _, exists := svc.current[liveKey]; !exists {
+		t.Fatal("live Pod snapshot removed")
+	}
+	if _, exists := svc.current[deletedKey]; exists {
+		t.Fatal("deleted Pod snapshot retained")
+	}
+}
+
+func TestStoreFailureDropsWithoutRetry(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a"}
+	client := goredis.NewClient(&goredis.Options{Addr: "127.0.0.1:1"})
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{
+		commands:  client,
+		discovery: staticDiscovery{instance: instance},
+		retention: time.Hour,
+		current:   make(map[discovery.InstanceKey]Snapshot),
+		now:       func() time.Time { return now },
+	}
+	payload, err := msgpack.Marshal(events.MetricsEvent{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := svc.Handle(events.KafkaKVEventMessage{Payload: payload}, true)
+	if result.Disposition != events.Drop || result.Err == nil {
+		t.Fatalf("Handle() = %+v", result)
+	}
+}
+
+func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	retention := 10 * time.Minute
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a"}
+	server := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	svc := &Service{
+		commands:  client,
+		discovery: staticDiscovery{instance: instance},
+		retention: retention,
+		current:   make(map[discovery.InstanceKey]Snapshot),
+		now:       func() time.Time { return now },
+	}
+
+	first := now.Add(-2 * time.Second).UnixMilli()
+	second := now.Add(-time.Second).UnixMilli()
+	for observedMs, status := range map[int64]string{first: "first", second: "second"} {
+		result := handleResult(t, svc, events.MetricsEvent{
+			ClusterName: "cluster-a", PodUID: "uid-a",
+			ObservedAt: time.UnixMilli(observedMs).Format(time.RFC3339Nano), Status: status,
+		}, true)
+		if result.Disposition != events.Ack || result.Err != nil {
+			t.Fatalf("Handle() = %+v", result)
+		}
+		if ttl := server.TTL(dataKey("model-a", "cluster-a", "uid-a", observedMs)); ttl != retention+dataTTLGrace {
+			t.Fatalf("data TTL = %v", ttl)
+		}
+	}
+	if ttl := server.TTL(modelIndexKey("model-a")); ttl != retention {
+		t.Fatalf("index TTL = %v", ttl)
+	}
+
+	page, err := svc.History("model-a", now.Add(-3*time.Second).UnixMilli(), now.UnixMilli(), 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].Status != "first" || page.NextCursor == "" {
+		t.Fatalf("first page = %+v", page)
+	}
+	page, err = svc.History("model-a", now.Add(-3*time.Second).UnixMilli(), now.UnixMilli(), 1, page.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].Status != "second" || page.NextCursor != "" {
+		t.Fatalf("second page = %+v", page)
+	}
+}
+
+func handleEvent(t *testing.T, svc *Service, event events.MetricsEvent) {
+	t.Helper()
+	result := handleResult(t, svc, event, false)
+	if result.Disposition != events.Ack || result.Err != nil {
+		t.Fatalf("Handle() = %+v", result)
+	}
+}
+
+func handleResult(t *testing.T, svc *Service, event events.MetricsEvent, isLeader bool) events.Result {
+	t.Helper()
+	payload, err := msgpack.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc.Handle(events.KafkaKVEventMessage{Payload: payload}, isLeader)
+}
+
+func TestIndexMemberAndKeys(t *testing.T) {
+	ref, ok := parseIndexMember("cluster/a/pod-a/1785484800000")
+	if !ok || ref.cluster != "cluster/a" || ref.podUID != "pod-a" || ref.observedMs != 1785484800000 {
+		t.Fatalf("parseIndexMember() = %+v, %v", ref, ok)
+	}
+	if got := dataKey("model-a", "cluster-a", "pod-a", 123); got != "lucario:metrics:model-a:cluster-a:pod-a:data:123" {
+		t.Fatalf("dataKey() = %q", got)
+	}
+	if _, ok := parseIndexMember("invalid"); ok {
+		t.Fatal("invalid index member accepted")
+	}
+}

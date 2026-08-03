@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/metrics"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 )
 
@@ -39,7 +39,7 @@ type Consumer struct {
 	partitionProgress  map[int32]kvrecover.PartitionProgress
 }
 
-func New(topic, group, bizdef string, expectedPartitions int, isLeader func() bool, kv *kvcache.Service, metrics *metrics.Service) (*Consumer, error) {
+func New(topic, group, bizdef string, expectedPartitions int, isLeader func() bool, kv *kvcache.Service, metrics *enginemetrics.Service) (*Consumer, error) {
 	if isLeader == nil {
 		return nil, fmt.Errorf("isLeader is required")
 	}

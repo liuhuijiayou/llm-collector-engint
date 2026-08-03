@@ -49,6 +49,10 @@ type Result struct {
 type KafkaKVEventMessage struct {
 	// InstanceName —— 推理引擎实例名称（通常为 Pod 名称），标识这条 KV Event 来自哪个引擎实例。
 	InstanceName string `msgpack:"instance_name"`
+	// ClusterName and PodUID identify engine_metrics producers. KV messages
+	// continue to use InstanceName for their existing domain pipeline.
+	ClusterName string `msgpack:"cluster_name"`
+	PodUID      string `msgpack:"pod_uid"`
 	// Topic —— ZMQ 层订阅的主题过滤器（如 "kv" 或空），注意不是 Kafka topic。
 	Topic []byte `msgpack:"topic"`
 	// Sequence —— 引擎端单调递增的事件序号，用于消费端检测事件缺口（gap）和重放；合成事件此值为 0。
@@ -68,8 +72,35 @@ type typedEnvelope struct {
 	Event msgpack.RawMessage `msgpack:"event"`
 }
 
+type MetricSample struct {
+	Value     float64           `msgpack:"value" json:"value"`
+	Labels    map[string]string `msgpack:"labels" json:"labels"`
+	Timestamp *int64            `msgpack:"timestamp,omitempty" json:"timestamp,omitempty"`
+}
+
+type MetricFamily struct {
+	Type    string         `msgpack:"type" json:"type"`
+	Samples []MetricSample `msgpack:"samples" json:"samples"`
+}
+
+type MetricsEvent struct {
+	ClusterName string                  `msgpack:"cluster_name"`
+	PodUID      string                  `msgpack:"pod_uid"`
+	ObservedAt  string                  `msgpack:"observed_at"`
+	Status      string                  `msgpack:"status"`
+	Metrics     map[string]MetricFamily `msgpack:"metrics"`
+}
+
 type engineMetricsHeader struct {
-	InstanceName string `msgpack:"instance_name"`
+	ClusterName string `msgpack:"cluster_name"`
+	PodUID      string `msgpack:"pod_uid"`
+}
+
+func (e MetricsEvent) Validate() error {
+	if e.ClusterName == "" || e.PodUID == "" || e.ObservedAt == "" {
+		return fmt.Errorf("invalid engine metrics event")
+	}
+	return nil
 }
 
 // DecodeMessage 从 Kafka record value 解码 Layer A 传输信封。它优先识别
@@ -112,10 +143,11 @@ func decodeTypedEnvelope(envelope typedEnvelope) (KafkaKVEventMessage, error) {
 			return KafkaKVEventMessage{}, fmt.Errorf("decode typed engine metrics event: %w", err)
 		}
 		return KafkaKVEventMessage{
-			InstanceName: header.InstanceName,
-			Topic:        []byte(TypeMetrics),
-			Payload:      append([]byte(nil), envelope.Event...),
-			route:        TypeMetrics,
+			ClusterName: header.ClusterName,
+			PodUID:      header.PodUID,
+			Topic:       []byte(TypeMetrics),
+			Payload:     append([]byte(nil), envelope.Event...),
+			route:       TypeMetrics,
 		}, nil
 	default:
 		return KafkaKVEventMessage{}, fmt.Errorf("unknown typed transport envelope type %q", envelope.Type)
@@ -124,7 +156,11 @@ func decodeTypedEnvelope(envelope typedEnvelope) (KafkaKVEventMessage, error) {
 
 // Validate 校验 Layer A 传输层不变量。Payload 的语义由 Layer B 校验，这里不做。
 func (m KafkaKVEventMessage) Validate() error {
-	if m.InstanceName == "" {
+	if RouteOf(m) == TypeMetrics {
+		if m.ClusterName == "" || m.PodUID == "" {
+			return fmt.Errorf("transport envelope missing cluster_name or pod_uid")
+		}
+	} else if m.InstanceName == "" {
 		return fmt.Errorf("transport envelope missing instance_name")
 	}
 	if len(m.Payload) == 0 {

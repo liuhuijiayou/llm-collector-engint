@@ -5,6 +5,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -54,6 +55,7 @@ func TestInstanceFromPod(t *testing.T) {
 	}
 
 	tests := map[string]func(*corev1.Pod){
+		"missing UID":        func(p *corev1.Pod) { p.UID = "" },
 		"missing IP":         func(p *corev1.Pod) { p.Status.PodIP = "" },
 		"terminating":        func(p *corev1.Pod) { now := metav1.Now(); p.DeletionTimestamp = &now },
 		"not ready":          func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse },
@@ -78,7 +80,7 @@ func TestInstanceFromPod(t *testing.T) {
 
 func TestRebuildModelSet(t *testing.T) {
 	first := validPod("pod-a", "10.0.0.1")
-	second := validPod("pod-b", "10.0.0.1")
+	second := validPod("pod-a", "10.0.0.1")
 	firstIndexer := newTestIndexer(t, first)
 	secondIndexer := newTestIndexer(t, second)
 	d := &Discovery{
@@ -87,42 +89,41 @@ func TestRebuildModelSet(t *testing.T) {
 			"cluster-a": {clusterName: "cluster-a", indexer: firstIndexer},
 			"cluster-b": {clusterName: "cluster-b", indexer: secondIndexer},
 		},
-		instances: make(map[instanceKey]Instance),
-		byModel:   make(map[string]map[instanceKey]struct{}),
+		instances: make(map[InstanceKey]Instance),
+		byModel:   make(map[string]map[InstanceKey]struct{}),
 	}
+	var removed []InstanceKey
+	d.SetInstanceRemovedHandler(func(key InstanceKey) { removed = append(removed, key) })
 	if err := d.rebuildModel("model-a"); err != nil {
 		t.Fatal(err)
 	}
-	key := instanceKey{modelName: "model-a", address: "10.0.0.1:9000"}
-	winner, ok := d.instances[key]
-	if !ok || len(d.instances) != 1 {
+	firstInstance, firstOK := d.GetInstance("cluster-a", string(first.UID))
+	secondInstance, secondOK := d.GetInstance("cluster-b", string(second.UID))
+	if !firstOK || !secondOK || len(d.instances) != 2 || firstInstance.ClusterName != "cluster-a" || secondInstance.ClusterName != "cluster-b" {
 		t.Fatalf("instances = %+v", d.instances)
 	}
 	listed := d.ListInstances("model-a", "10.0.0.1:9000")
-	if len(listed) != 1 || listed[0].PodName != winner.PodName {
+	if len(listed) != 2 {
 		t.Fatalf("ListInstances() = %+v", listed)
 	}
 	listed[0].Labels["mutated"] = "true"
-	if _, mutated := d.instances[key].Labels["mutated"]; mutated {
+	if instance, _ := d.GetInstance(listed[0].ClusterName, listed[0].PodUID); instance.Labels["mutated"] != "" {
 		t.Fatal("ListInstances returned mutable labels")
 	}
 	if got := d.ListInstances("other-model", ""); len(got) != 0 {
 		t.Fatalf("ListInstances(other-model) = %+v", got)
 	}
-	if winner.PodName == first.Name {
-		if err := firstIndexer.Delete(first); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		if err := secondIndexer.Delete(second); err != nil {
-			t.Fatal(err)
-		}
+	if err := firstIndexer.Delete(first); err != nil {
+		t.Fatal(err)
 	}
 	if err := d.rebuildModel("model-a"); err != nil {
 		t.Fatal(err)
 	}
-	if replacement := d.instances[key]; replacement.PodName == "" || replacement.PodName == winner.PodName {
-		t.Fatalf("replacement = %+v, previous winner = %+v", replacement, winner)
+	if _, exists := d.GetInstance("cluster-a", string(first.UID)); exists {
+		t.Fatalf("deleted Pod remains: %+v", d.instances)
+	}
+	if len(removed) != 1 || removed[0] != (InstanceKey{ClusterName: "cluster-a", PodUID: string(first.UID)}) {
+		t.Fatalf("removed callbacks = %+v", removed)
 	}
 
 	d.excludedDC = "SH"
@@ -131,6 +132,9 @@ func TestRebuildModelSet(t *testing.T) {
 	}
 	if len(d.instances) != 0 || len(d.byModel) != 0 {
 		t.Fatalf("excluded instances remain: %+v, %+v", d.instances, d.byModel)
+	}
+	if len(removed) != 2 || removed[1] != (InstanceKey{ClusterName: "cluster-b", PodUID: string(second.UID)}) {
+		t.Fatalf("removed callbacks = %+v", removed)
 	}
 }
 
@@ -150,6 +154,7 @@ func validPod(name, ip string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
+			UID:         types.UID("uid-" + name),
 			Namespace:   "default",
 			Labels:      map[string]string{modelServiceNameLabel: "model-a"},
 			Annotations: map[string]string{portsAnnotation: `[{"name":"AUTO_PORT3","value":"9000"},{"name":"AUTO_PORT4","value":"9001"}]`},

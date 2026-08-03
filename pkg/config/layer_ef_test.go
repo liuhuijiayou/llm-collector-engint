@@ -12,7 +12,7 @@ import (
 
 func layerEFConfig(extra string) string {
 	base := `{"bizdef":"b","kess_service_name":"s","kafka_topic":"t","kafka_partition_count":4,"redis_resource":"r",` +
-		`"leader_lease_seconds":10,"leader_renew_seconds":3`
+		`"engine_metrics_retention_seconds":600,"leader_lease_seconds":10,"leader_renew_seconds":3`
 	if extra != "" {
 		base += "," + extra
 	}

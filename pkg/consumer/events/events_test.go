@@ -58,10 +58,11 @@ func TestDecodeCollectorTypedKVEnvelope(t *testing.T) {
 
 func TestDecodeCollectorTypedEngineMetricsEnvelope(t *testing.T) {
 	event := map[string]any{
-		"instance_name": "engine-1",
-		"observed_at":   "2026-08-03T00:00:00Z",
-		"status":        "ok",
-		"metrics":       map[string]any{},
+		"cluster_name": "cluster-a",
+		"pod_uid":      "uid-a",
+		"observed_at":  "2026-08-03T00:00:00Z",
+		"status":       "ok",
+		"metrics":      map[string]any{},
 	}
 	encoded, err := msgpack.Marshal(map[string]any{"type": TypeEngineMetrics, "event": event})
 	if err != nil {
@@ -71,11 +72,29 @@ func TestDecodeCollectorTypedEngineMetricsEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode typed metrics envelope: %v", err)
 	}
-	if got.InstanceName != "engine-1" || len(got.Payload) == 0 {
+	if got.ClusterName != "cluster-a" || got.PodUID != "uid-a" || len(got.Payload) == 0 {
 		t.Fatalf("typed metrics message = %+v", got)
 	}
 	if got := RouteOf(got); got != TypeMetrics {
 		t.Fatalf("typed metrics route = %q, want %q", got, TypeMetrics)
+	}
+}
+
+func TestDecodeEngineMetricsOnlyReadsHeader(t *testing.T) {
+	encoded, err := msgpack.Marshal(map[string]any{
+		"type": TypeEngineMetrics,
+		"event": map[string]any{
+			"cluster_name": "cluster-a",
+			"pod_uid":      "uid-a",
+			"metrics":      "decoded by the metrics service",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := DecodeMessage(encoded)
+	if err != nil || message.ClusterName != "cluster-a" || message.PodUID != "uid-a" {
+		t.Fatalf("DecodeMessage() = %+v, %v", message, err)
 	}
 }
 

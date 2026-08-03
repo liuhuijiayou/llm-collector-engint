@@ -18,11 +18,20 @@ export function matchPrefix(blockHashes: number[]) {
   );
 }
 
-export function metricSnapshot(instanceID: string) {
-  return request<{ values?: Record<string, number> }>(`/v1/metrics/instances/${encodeURIComponent(instanceID)}`);
-}
+export type MetricSample = { value: number | null; labels: Record<string, string>; timestamp?: number };
+export type MetricFamily = { type: string; samples: MetricSample[] };
+export type MetricObservation = { observed_ms: number; status: string; metrics: Record<string, MetricFamily> };
+export type MetricHistoryInstance = { cluster: string; pod_uid: string; observations: MetricObservation[] };
+export type MetricHistoryPage = {
+  model: string;
+  from_ms: number;
+  to_ms: number;
+  instances: MetricHistoryInstance[];
+  next_cursor?: string;
+};
 
-export function metricSeries(instanceID: string, name: string, fromMs: number, toMs: number) {
-  const query = new URLSearchParams({ name, from_ms: String(fromMs), to_ms: String(toMs) });
-  return request<{ samples?: { timestampMs?: number; timestamp_ms?: number; value: number }[] }>(`/v1/metrics/instances/${encodeURIComponent(instanceID)}?${query}`);
+export function metricHistory(model: string, fromMs: number, toMs: number, cursor = "", signal?: AbortSignal) {
+  const query = new URLSearchParams({ from_ms: String(fromMs), to_ms: String(toMs), limit: "5000" });
+  if (cursor) query.set("cursor", cursor);
+	return request<MetricHistoryPage>(`/v1/models/${encodeURIComponent(model)}/engine-metrics?${query}`, { signal });
 }

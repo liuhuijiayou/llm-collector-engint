@@ -145,7 +145,7 @@ func modelServiceName(pod *corev1.Pod) string {
 
 func instanceFromPod(pod *corev1.Pod, portEnvKey string) *Instance {
 	modelName := modelServiceName(pod)
-	if modelName == "" || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil || !podReady(pod) || pod.Labels[trafficSheddingLabel] == "true" {
+	if modelName == "" || pod.UID == "" || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil || !podReady(pod) || pod.Labels[trafficSheddingLabel] == "true" {
 		return nil
 	}
 	metadata, err := inferenceMetadata(pod)
@@ -179,7 +179,7 @@ func instanceFromPod(pod *corev1.Pod, portEnvKey string) *Instance {
 	if len(parts) >= 2 {
 		dc = parts[1]
 	}
-	return &Instance{ModelName: modelName, Address: address, Protocol: "http", PodName: pod.Name, Labels: labels, DC: dc}
+	return &Instance{ModelName: modelName, Address: address, Protocol: "http", PodName: pod.Name, PodUID: string(pod.UID), Labels: labels, DC: dc}
 }
 
 func inferenceMetadata(pod *corev1.Pod) (map[string]string, error) {

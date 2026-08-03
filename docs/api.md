@@ -1,19 +1,30 @@
-# 当前 gRPC 与 HTTP 接口
+# gRPC 与 HTTP 接口
 
-## HTTP
+## gRPC 当前指标
 
-所有副本在 `AUTO_PORT0` 监听 HTTP。
+`LucarioService.GetCurrentEngineMetrics` 查询一个模型当前全部实例：
 
-| Method | Path | 当前行为 |
-| --- | --- | --- |
-| `GET` | `/healthz` | 实例 ready 时返回 `200 ok`，退出时返回 `503` |
-| `GET` | `/` 及静态资源 | 每个实例从嵌入的 `web/dist` 提供前端文件 |
-| 任意 | 其他 path | 实例运行时交给静态文件 server，文件不存在时返回 `404`；退出时返回 `503` |
+```text
+request:  model, max_age_ms
+response: instances[
+  model, cluster, pod, pod_uid, address, labels, dc, dp_rank?,
+  observed_ms, status, metrics
+]
+```
 
-当前没有 `/v1` HTTP 业务路由。前端 API client 已包含 `/v1/instances`、`/v1/match_prefix` 和 `/v1/metrics/...` 请求，但这些请求在当前后端会返回 `404`。
+`model` 必填。`max_age_ms=0` 默认 15 秒，不能为负数。该参数只过滤当前 Leader 的本机内存快照，与 Redis 历史 retention 无关。
 
-## gRPC
+## HTTP 历史指标
 
-每个实例都在 `AUTO_PORT1` 创建 KESS gRPC server，并注册 `LucarioService`。当前 proto service 没有任何 RPC method。
+```http
+GET /v1/models/:model/engine-metrics?from_ms=...&to_ms=...&limit=...&cursor=...
+```
 
-Unary interceptor 仅在实例退出时返回 gRPC `Unavailable`；leader 状态不影响 gRPC 服务。
+- 时间范围必填，必须位于 Lucario 当前时间的最近 retention 窗口内，跨度不能超过 retention；边界允许 5 秒传输和时钟误差。
+- `limit` 默认 1000、最大 5000。
+- `cursor` 使用上一页返回的 `next_cursor`。
+- 相同 observed timestamp 的记录不会跨页拆分，因此一页可能略多于 limit。
+- 响应按 cluster/pod_uid 分组，包含完整 observations。
+- MsgPack 和 gRPC 中的 NaN/Inf 在 HTTP JSON 中输出 `null`。
+
+`/healthz` 和静态前端行为保持不变。服务退出期间 HTTP 返回 503，gRPC unary interceptor 返回 `Unavailable`。

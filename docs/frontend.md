@@ -2,7 +2,7 @@
 
 ## 当前页面
 
-前端位于 `web/`，使用 React、Vite 和 Tailwind，包含 KV Cache 与 Metrics 两个页面。页面的 API client 会请求 `/v1`，但当前 Go 后端尚未实现这些路由，因此只能查看页面框架，请求会返回 `404`。
+前端位于 `web/`，使用 React、Vite 和 Tailwind，包含 KV Cache 与 Metrics 两个页面。Metrics 页面按模型和时间窗口分页读取历史数据，并使用原生 SVG 叠加展示各实例的 `sglang:load0`、`sglang:load1` 曲线。
 
 ## Vite 开发
 

@@ -136,7 +136,7 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 		"typed kv empty payload": mustEncodeValue(t, map[string]any{
 			"type": events.TypeKV, "event": events.KafkaKVEventMessage{InstanceName: "engine-1"},
 		}),
-		"typed metrics missing instance_name": mustEncodeValue(t, map[string]any{
+		"typed metrics missing identity": mustEncodeValue(t, map[string]any{
 			"type": events.TypeEngineMetrics, "event": map[string]any{"status": "ok"},
 		}),
 	} {
@@ -162,7 +162,7 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 		},
 	}
 	kv := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeKV), Payload: []byte("batch")}))
-	metrics := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeMetrics), Payload: []byte("batch")}))
+	metrics := c.prepare(mustEncode(t, events.KafkaKVEventMessage{ClusterName: "cluster-a", PodUID: "uid-a", Topic: []byte(events.TypeMetrics), Payload: []byte("batch")}))
 	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeMetrics {
 		t.Fatalf("routes = %q, %q", kv.typeName, metrics.typeName)
 	}
@@ -202,10 +202,11 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	metrics := c.prepare(mustEncodeValue(t, map[string]any{
 		"type": events.TypeEngineMetrics,
 		"event": map[string]any{
-			"instance_name": "engine-1",
-			"observed_at":   "2026-08-03T00:00:00Z",
-			"status":        "ok",
-			"metrics":       map[string]any{},
+			"cluster_name": "cluster-a",
+			"pod_uid":      "uid-a",
+			"observed_at":  "2026-08-03T00:00:00Z",
+			"status":       "ok",
+			"metrics":      map[string]any{},
 		},
 	}))
 	if kv.dropErr != nil || kv.typeName != events.TypeKV {

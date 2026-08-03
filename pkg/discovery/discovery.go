@@ -15,18 +15,20 @@ import (
 const maxRetries = 15
 
 type Instance struct {
-	ModelName string
-	Address   string
-	Protocol  string
-	PodName   string
-	Labels    map[string]string
-	DC        string
-	DPRank    *int `json:"dp_rank,omitempty"`
+	ClusterName string
+	PodUID      string
+	ModelName   string
+	Address     string
+	Protocol    string
+	PodName     string
+	Labels      map[string]string
+	DC          string
+	DPRank      *int `json:"dp_rank,omitempty"`
 }
 
-type instanceKey struct {
-	modelName string
-	address   string
+type InstanceKey struct {
+	ClusterName string
+	PodUID      string
 }
 
 type Discovery struct {
@@ -37,11 +39,19 @@ type Discovery struct {
 	controllers map[string]*podController
 	queue       workqueue.RateLimitingInterface
 
-	mu        sync.RWMutex
-	instances map[instanceKey]Instance
-	byModel   map[string]map[instanceKey]struct{}
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	mu                sync.RWMutex
+	instances         map[InstanceKey]Instance
+	byModel           map[string]map[InstanceKey]struct{}
+	onInstanceRemoved func(InstanceKey)
+	wg                sync.WaitGroup
+	closeOnce         sync.Once
+}
+
+// SetInstanceRemovedHandler registers the owner callback for removed instances.
+func (d *Discovery) SetInstanceRemovedHandler(handler func(InstanceKey)) {
+	d.mu.Lock()
+	d.onInstanceRemoved = handler
+	d.mu.Unlock()
 }
 
 func New(ctx, syncCtx context.Context, kubeconfigs map[string]string, excludedDC, portEnvKey string) (*Discovery, error) {
@@ -55,8 +65,8 @@ func New(ctx, syncCtx context.Context, kubeconfigs map[string]string, excludedDC
 		portEnvKey:  portEnvKey,
 		controllers: make(map[string]*podController, len(kubeconfigs)),
 		queue:       workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "inference-instance-discovery"),
-		instances:   make(map[instanceKey]Instance),
-		byModel:     make(map[string]map[instanceKey]struct{}),
+		instances:   make(map[InstanceKey]Instance),
+		byModel:     make(map[string]map[InstanceKey]struct{}),
 	}
 
 	for clusterName, kubeconfig := range kubeconfigs {
@@ -104,6 +114,18 @@ func (d *Discovery) Close() {
 			controller.factory.Shutdown()
 		}
 	})
+}
+
+// GetInstance returns the current instance identified by cluster and Pod UID.
+func (d *Discovery) GetInstance(clusterName, podUID string) (Instance, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	instance, ok := d.instances[InstanceKey{ClusterName: clusterName, PodUID: podUID}]
+	if !ok {
+		return Instance{}, false
+	}
+	instance.Labels = cloneLabels(instance.Labels)
+	return instance, true
 }
 
 // ListInstances returns instances matching the non-empty filters in unspecified order.
@@ -176,7 +198,7 @@ func (d *Discovery) processNextWorkItem() bool {
 }
 
 func (d *Discovery) rebuildModel(modelName string) error {
-	next := make(map[instanceKey]Instance)
+	next := make(map[InstanceKey]Instance)
 	for _, controller := range d.controllers {
 		objects, err := controller.indexer.ByIndex(modelNameIndex, modelName)
 		if err != nil {
@@ -191,7 +213,8 @@ func (d *Discovery) rebuildModel(modelName string) error {
 			if instance == nil || d.excludedDC != "" && strings.TrimSpace(instance.DC) == d.excludedDC {
 				continue
 			}
-			key := instanceKey{modelName: instance.ModelName, address: instance.Address}
+			instance.ClusterName = controller.clusterName
+			key := InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 			if _, exists := next[key]; !exists {
 				next[key] = *instance
 			}
@@ -199,19 +222,29 @@ func (d *Discovery) rebuildModel(modelName string) error {
 	}
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	removed := make([]InstanceKey, 0)
 	for key := range d.byModel[modelName] {
+		if _, exists := next[key]; !exists {
+			removed = append(removed, key)
+		}
 		delete(d.instances, key)
 	}
 	if len(next) == 0 {
 		delete(d.byModel, modelName)
-		return nil
+	} else {
+		keys := make(map[InstanceKey]struct{}, len(next))
+		for key, instance := range next {
+			d.instances[key] = instance
+			keys[key] = struct{}{}
+		}
+		d.byModel[modelName] = keys
 	}
-	keys := make(map[instanceKey]struct{}, len(next))
-	for key, instance := range next {
-		d.instances[key] = instance
-		keys[key] = struct{}{}
+	handler := d.onInstanceRemoved
+	d.mu.Unlock()
+	if handler != nil {
+		for _, key := range removed {
+			handler(key)
+		}
 	}
-	d.byModel[modelName] = keys
 	return nil
 }

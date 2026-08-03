@@ -73,8 +73,10 @@ Kafka message key 为 `instance_name`。collector 使用该 key 选择 partition
 collector 的 Metrics 记录使用相同的 typed-envelope 思路：
 
 ```text
-{type: "engine_metrics", event: {instance_name, observed_at, status, metrics}}
+{type: "engine_metrics", event: {cluster_name, pod_uid, observed_at, status, metrics}}
 ```
+
+Lucario 保留正常的 `observed_at`；若其晚于 Lucario 当前时间，则按当前时间记录，避免未来时间戳长期占据当前快照。
 
 ## 4. Lucario 当前消费格式
 
@@ -98,13 +100,13 @@ type KafkaKVEventMessage struct {
 
 - 先探测 `type/event`；存在任一外层字段就按 typed envelope 严格处理，不静默降级；
 - `type="kv"`：把 `event` 解码为 `KafkaKVEventMessage`；
-- `type="engine_metrics"`：提取 `instance_name`，把 event 原始 msgpack 保存为内部 `Payload` 并路由到 Metrics handler；
+- `type="engine_metrics"`：提取 `cluster_name` 和 `pod_uid`，把 event 原始 msgpack 保存为内部 `Payload` 并路由到 Metrics handler；
 - 没有 `type/event`：回退解码旧扁平 KV；
 - 未知 type、缺少 type/event 或损坏 MsgPack：返回不可重试协议错误。
 
 通用传输层要求：
 
-- `instance_name` 非空；
+- KV 的 `instance_name` 非空；EngineMetrics 的 `cluster_name`、`pod_uid` 非空；
 - `payload` 非空；
 - typed envelope 的 `type` 优先决定路由，避免 KV 的 ZMQ topic 恰好为 `metrics` 时误路由；
 - 仅对旧扁平格式使用 `topic == "metrics"` 进入 Metrics handler，其他值进入 KV handler。

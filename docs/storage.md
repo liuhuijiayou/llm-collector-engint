@@ -1,17 +1,17 @@
-# 当前存储状态
+# EngineMetrics 存储
 
-## Redis
+当前 Leader 在内存中保存每个 `{cluster,pod_uid}` 最新观测，仅接受不早于当前快照的更新。当前 gRPC 查询以 Discovery 的当前模型实例为准，并按 `max_age_ms` 过滤。
 
-当前代码只在以下位置使用 Redis：
+仅 Leader 写 Redis 历史：
 
-| Key/operation | 用途 |
-| --- | --- |
-| `lucario:leader` | 使用 `SET NX` 获取 lease，Lua 脚本续租和释放 lease；本地使用从 Redis 请求开始时间计算的保守 deadline |
+```text
+lucario:metrics:{model}:{cluster}:{pod_uid}:data:{observed_ms}
+lucario:metrics:{model}:index
+```
 
-`pkg/kvcache` 和 `pkg/metrics` 持有 Redis client，但 handler 当前不执行操作，没有读写任何领域 key。
+- Data 是 MsgPack String，保存 `{status,metrics}`，TTL 为 retention 加 5 分钟。
+- Index 是 ZSet，score 为 `observed_ms`，member 为 `cluster/pod_uid/observed_ms`。
+- 每次写入在一个 Redis 事务中执行 SET、ZADD、过期索引清理和 EXPIRE。
+- 超过 retention 的迟到事件不写入；查询遇到已过期或无效数据时跳过。
 
-## 实例本地状态
-
-每个实例的 `pkg/discovery` 使用 Kubernetes informer 和内存 map 保存当前可用的推理实例。实例按 model name 和 address 索引；数据来自 Pod label、环境变量、annotation、IP、节点信息和 ready 状态。
-
-当前没有 KV Cache 本地索引，也没有从 Redis 恢复 KV 或 Metrics 状态的逻辑。切主不会重建 Discovery；它只在实例进程停止时随 context 关闭。
+历史驻留时间由必填配置 `engine_metrics_retention_seconds` 控制。不使用实例级 ZSet，也不从 Redis 恢复本机当前快照。

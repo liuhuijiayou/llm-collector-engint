@@ -7,7 +7,10 @@
 package pb
 
 import (
+	context "context"
 	grpc "google.golang.org/grpc"
+	codes "google.golang.org/grpc/codes"
+	status "google.golang.org/grpc/status"
 )
 
 // This is a compile-time assertion to ensure that this generated file
@@ -15,10 +18,15 @@ import (
 // Requires gRPC-Go v1.64.0 or later.
 const _ = grpc.SupportPackageIsVersion9
 
+const (
+	LucarioService_GetCurrentEngineMetrics_FullMethodName = "/lucario.LucarioService/GetCurrentEngineMetrics"
+)
+
 // LucarioServiceClient is the client API for LucarioService service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type LucarioServiceClient interface {
+	GetCurrentEngineMetrics(ctx context.Context, in *GetCurrentEngineMetricsRequest, opts ...grpc.CallOption) (*GetCurrentEngineMetricsResponse, error)
 }
 
 type lucarioServiceClient struct {
@@ -29,10 +37,21 @@ func NewLucarioServiceClient(cc grpc.ClientConnInterface) LucarioServiceClient {
 	return &lucarioServiceClient{cc}
 }
 
+func (c *lucarioServiceClient) GetCurrentEngineMetrics(ctx context.Context, in *GetCurrentEngineMetricsRequest, opts ...grpc.CallOption) (*GetCurrentEngineMetricsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetCurrentEngineMetricsResponse)
+	err := c.cc.Invoke(ctx, LucarioService_GetCurrentEngineMetrics_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LucarioServiceServer is the server API for LucarioService service.
 // All implementations must embed UnimplementedLucarioServiceServer
 // for forward compatibility.
 type LucarioServiceServer interface {
+	GetCurrentEngineMetrics(context.Context, *GetCurrentEngineMetricsRequest) (*GetCurrentEngineMetricsResponse, error)
 	mustEmbedUnimplementedLucarioServiceServer()
 }
 
@@ -43,6 +62,9 @@ type LucarioServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedLucarioServiceServer struct{}
 
+func (UnimplementedLucarioServiceServer) GetCurrentEngineMetrics(context.Context, *GetCurrentEngineMetricsRequest) (*GetCurrentEngineMetricsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetCurrentEngineMetrics not implemented")
+}
 func (UnimplementedLucarioServiceServer) mustEmbedUnimplementedLucarioServiceServer() {}
 func (UnimplementedLucarioServiceServer) testEmbeddedByValue()                        {}
 
@@ -64,13 +86,36 @@ func RegisterLucarioServiceServer(s grpc.ServiceRegistrar, srv LucarioServiceSer
 	s.RegisterService(&LucarioService_ServiceDesc, srv)
 }
 
+func _LucarioService_GetCurrentEngineMetrics_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCurrentEngineMetricsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LucarioServiceServer).GetCurrentEngineMetrics(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LucarioService_GetCurrentEngineMetrics_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LucarioServiceServer).GetCurrentEngineMetrics(ctx, req.(*GetCurrentEngineMetricsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LucarioService_ServiceDesc is the grpc.ServiceDesc for LucarioService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var LucarioService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "lucario.LucarioService",
 	HandlerType: (*LucarioServiceServer)(nil),
-	Methods:     []grpc.MethodDesc{},
-	Streams:     []grpc.StreamDesc{},
-	Metadata:    "lucario.proto",
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "GetCurrentEngineMetrics",
+			Handler:    _LucarioService_GetCurrentEngineMetrics_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "lucario.proto",
 }

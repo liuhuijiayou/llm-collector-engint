@@ -22,11 +22,11 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/config"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvsink"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/leader"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/metrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/kess"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -208,7 +208,7 @@ func run() error {
 	}
 
 	kvService := kvcache.New(instanceDiscovery)
-	metricsService := metrics.New(redisClient, instanceDiscovery)
+	metricsService := enginemetrics.New(ctx, redisClient, instanceDiscovery, cfg.MetricsRetention())
 	grpcAPI.SetServices(kvService, metricsService)
 	httpAPI.SetServices(kvService, metricsService)
 

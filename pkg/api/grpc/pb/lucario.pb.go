@@ -10,6 +10,7 @@ import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
+	sync "sync"
 	unsafe "unsafe"
 )
 
@@ -20,20 +21,423 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type GetCurrentEngineMetricsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Model         string                 `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	MaxAgeMs      int64                  `protobuf:"varint,2,opt,name=max_age_ms,json=maxAgeMs,proto3" json:"max_age_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetCurrentEngineMetricsRequest) Reset() {
+	*x = GetCurrentEngineMetricsRequest{}
+	mi := &file_lucario_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetCurrentEngineMetricsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetCurrentEngineMetricsRequest) ProtoMessage() {}
+
+func (x *GetCurrentEngineMetricsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetCurrentEngineMetricsRequest.ProtoReflect.Descriptor instead.
+func (*GetCurrentEngineMetricsRequest) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *GetCurrentEngineMetricsRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *GetCurrentEngineMetricsRequest) GetMaxAgeMs() int64 {
+	if x != nil {
+		return x.MaxAgeMs
+	}
+	return 0
+}
+
+type GetCurrentEngineMetricsResponse struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Instances     []*EngineMetricsInstance `protobuf:"bytes,1,rep,name=instances,proto3" json:"instances,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetCurrentEngineMetricsResponse) Reset() {
+	*x = GetCurrentEngineMetricsResponse{}
+	mi := &file_lucario_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetCurrentEngineMetricsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetCurrentEngineMetricsResponse) ProtoMessage() {}
+
+func (x *GetCurrentEngineMetricsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetCurrentEngineMetricsResponse.ProtoReflect.Descriptor instead.
+func (*GetCurrentEngineMetricsResponse) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *GetCurrentEngineMetricsResponse) GetInstances() []*EngineMetricsInstance {
+	if x != nil {
+		return x.Instances
+	}
+	return nil
+}
+
+type EngineMetricsInstance struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	Model         string                   `protobuf:"bytes,1,opt,name=model,proto3" json:"model,omitempty"`
+	Cluster       string                   `protobuf:"bytes,2,opt,name=cluster,proto3" json:"cluster,omitempty"`
+	Pod           string                   `protobuf:"bytes,3,opt,name=pod,proto3" json:"pod,omitempty"`
+	Address       string                   `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"`
+	Labels        map[string]string        `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Dc            string                   `protobuf:"bytes,6,opt,name=dc,proto3" json:"dc,omitempty"`
+	DpRank        *int32                   `protobuf:"varint,7,opt,name=dp_rank,json=dpRank,proto3,oneof" json:"dp_rank,omitempty"`
+	ObservedMs    int64                    `protobuf:"varint,8,opt,name=observed_ms,json=observedMs,proto3" json:"observed_ms,omitempty"`
+	Status        string                   `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
+	Metrics       map[string]*MetricFamily `protobuf:"bytes,10,rep,name=metrics,proto3" json:"metrics,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	PodUid        string                   `protobuf:"bytes,11,opt,name=pod_uid,json=podUid,proto3" json:"pod_uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EngineMetricsInstance) Reset() {
+	*x = EngineMetricsInstance{}
+	mi := &file_lucario_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EngineMetricsInstance) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EngineMetricsInstance) ProtoMessage() {}
+
+func (x *EngineMetricsInstance) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EngineMetricsInstance.ProtoReflect.Descriptor instead.
+func (*EngineMetricsInstance) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *EngineMetricsInstance) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetCluster() string {
+	if x != nil {
+		return x.Cluster
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetPod() string {
+	if x != nil {
+		return x.Pod
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *EngineMetricsInstance) GetDc() string {
+	if x != nil {
+		return x.Dc
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetDpRank() int32 {
+	if x != nil && x.DpRank != nil {
+		return *x.DpRank
+	}
+	return 0
+}
+
+func (x *EngineMetricsInstance) GetObservedMs() int64 {
+	if x != nil {
+		return x.ObservedMs
+	}
+	return 0
+}
+
+func (x *EngineMetricsInstance) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *EngineMetricsInstance) GetMetrics() map[string]*MetricFamily {
+	if x != nil {
+		return x.Metrics
+	}
+	return nil
+}
+
+func (x *EngineMetricsInstance) GetPodUid() string {
+	if x != nil {
+		return x.PodUid
+	}
+	return ""
+}
+
+type MetricFamily struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	Samples       []*MetricSample        `protobuf:"bytes,2,rep,name=samples,proto3" json:"samples,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricFamily) Reset() {
+	*x = MetricFamily{}
+	mi := &file_lucario_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricFamily) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricFamily) ProtoMessage() {}
+
+func (x *MetricFamily) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricFamily.ProtoReflect.Descriptor instead.
+func (*MetricFamily) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *MetricFamily) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *MetricFamily) GetSamples() []*MetricSample {
+	if x != nil {
+		return x.Samples
+	}
+	return nil
+}
+
+type MetricSample struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Value         float64                `protobuf:"fixed64,1,opt,name=value,proto3" json:"value,omitempty"`
+	Labels        map[string]string      `protobuf:"bytes,2,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Timestamp     *int64                 `protobuf:"varint,3,opt,name=timestamp,proto3,oneof" json:"timestamp,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricSample) Reset() {
+	*x = MetricSample{}
+	mi := &file_lucario_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricSample) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricSample) ProtoMessage() {}
+
+func (x *MetricSample) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricSample.ProtoReflect.Descriptor instead.
+func (*MetricSample) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *MetricSample) GetValue() float64 {
+	if x != nil {
+		return x.Value
+	}
+	return 0
+}
+
+func (x *MetricSample) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *MetricSample) GetTimestamp() int64 {
+	if x != nil && x.Timestamp != nil {
+		return *x.Timestamp
+	}
+	return 0
+}
+
 var File_lucario_proto protoreflect.FileDescriptor
 
 const file_lucario_proto_rawDesc = "" +
 	"\n" +
-	"\rlucario.proto\x12\alucario2\x10\n" +
-	"\x0eLucarioServiceBGZEgit.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/grpc/pb;pbb\x06proto3"
+	"\rlucario.proto\x12\alucario\"T\n" +
+	"\x1eGetCurrentEngineMetricsRequest\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x1c\n" +
+	"\n" +
+	"max_age_ms\x18\x02 \x01(\x03R\bmaxAgeMs\"_\n" +
+	"\x1fGetCurrentEngineMetricsResponse\x12<\n" +
+	"\tinstances\x18\x01 \x03(\v2\x1e.lucario.EngineMetricsInstanceR\tinstances\"\x98\x04\n" +
+	"\x15EngineMetricsInstance\x12\x14\n" +
+	"\x05model\x18\x01 \x01(\tR\x05model\x12\x18\n" +
+	"\acluster\x18\x02 \x01(\tR\acluster\x12\x10\n" +
+	"\x03pod\x18\x03 \x01(\tR\x03pod\x12\x18\n" +
+	"\aaddress\x18\x04 \x01(\tR\aaddress\x12B\n" +
+	"\x06labels\x18\x05 \x03(\v2*.lucario.EngineMetricsInstance.LabelsEntryR\x06labels\x12\x0e\n" +
+	"\x02dc\x18\x06 \x01(\tR\x02dc\x12\x1c\n" +
+	"\adp_rank\x18\a \x01(\x05H\x00R\x06dpRank\x88\x01\x01\x12\x1f\n" +
+	"\vobserved_ms\x18\b \x01(\x03R\n" +
+	"observedMs\x12\x16\n" +
+	"\x06status\x18\t \x01(\tR\x06status\x12E\n" +
+	"\ametrics\x18\n" +
+	" \x03(\v2+.lucario.EngineMetricsInstance.MetricsEntryR\ametrics\x12\x17\n" +
+	"\apod_uid\x18\v \x01(\tR\x06podUid\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aQ\n" +
+	"\fMetricsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12+\n" +
+	"\x05value\x18\x02 \x01(\v2\x15.lucario.MetricFamilyR\x05value:\x028\x01B\n" +
+	"\n" +
+	"\b_dp_rank\"S\n" +
+	"\fMetricFamily\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12/\n" +
+	"\asamples\x18\x02 \x03(\v2\x15.lucario.MetricSampleR\asamples\"\xcb\x01\n" +
+	"\fMetricSample\x12\x14\n" +
+	"\x05value\x18\x01 \x01(\x01R\x05value\x129\n" +
+	"\x06labels\x18\x02 \x03(\v2!.lucario.MetricSample.LabelsEntryR\x06labels\x12!\n" +
+	"\ttimestamp\x18\x03 \x01(\x03H\x00R\ttimestamp\x88\x01\x01\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\f\n" +
+	"\n" +
+	"_timestamp2~\n" +
+	"\x0eLucarioService\x12l\n" +
+	"\x17GetCurrentEngineMetrics\x12'.lucario.GetCurrentEngineMetricsRequest\x1a(.lucario.GetCurrentEngineMetricsResponseBGZEgit.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/grpc/pb;pbb\x06proto3"
 
-var file_lucario_proto_goTypes = []any{}
+var (
+	file_lucario_proto_rawDescOnce sync.Once
+	file_lucario_proto_rawDescData []byte
+)
+
+func file_lucario_proto_rawDescGZIP() []byte {
+	file_lucario_proto_rawDescOnce.Do(func() {
+		file_lucario_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_lucario_proto_rawDesc), len(file_lucario_proto_rawDesc)))
+	})
+	return file_lucario_proto_rawDescData
+}
+
+var file_lucario_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_lucario_proto_goTypes = []any{
+	(*GetCurrentEngineMetricsRequest)(nil),  // 0: lucario.GetCurrentEngineMetricsRequest
+	(*GetCurrentEngineMetricsResponse)(nil), // 1: lucario.GetCurrentEngineMetricsResponse
+	(*EngineMetricsInstance)(nil),           // 2: lucario.EngineMetricsInstance
+	(*MetricFamily)(nil),                    // 3: lucario.MetricFamily
+	(*MetricSample)(nil),                    // 4: lucario.MetricSample
+	nil,                                     // 5: lucario.EngineMetricsInstance.LabelsEntry
+	nil,                                     // 6: lucario.EngineMetricsInstance.MetricsEntry
+	nil,                                     // 7: lucario.MetricSample.LabelsEntry
+}
 var file_lucario_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	2, // 0: lucario.GetCurrentEngineMetricsResponse.instances:type_name -> lucario.EngineMetricsInstance
+	5, // 1: lucario.EngineMetricsInstance.labels:type_name -> lucario.EngineMetricsInstance.LabelsEntry
+	6, // 2: lucario.EngineMetricsInstance.metrics:type_name -> lucario.EngineMetricsInstance.MetricsEntry
+	4, // 3: lucario.MetricFamily.samples:type_name -> lucario.MetricSample
+	7, // 4: lucario.MetricSample.labels:type_name -> lucario.MetricSample.LabelsEntry
+	3, // 5: lucario.EngineMetricsInstance.MetricsEntry.value:type_name -> lucario.MetricFamily
+	0, // 6: lucario.LucarioService.GetCurrentEngineMetrics:input_type -> lucario.GetCurrentEngineMetricsRequest
+	1, // 7: lucario.LucarioService.GetCurrentEngineMetrics:output_type -> lucario.GetCurrentEngineMetricsResponse
+	7, // [7:8] is the sub-list for method output_type
+	6, // [6:7] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_lucario_proto_init() }
@@ -41,18 +445,21 @@ func file_lucario_proto_init() {
 	if File_lucario_proto != nil {
 		return
 	}
+	file_lucario_proto_msgTypes[2].OneofWrappers = []any{}
+	file_lucario_proto_msgTypes[4].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_lucario_proto_rawDesc), len(file_lucario_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   0,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_lucario_proto_goTypes,
 		DependencyIndexes: file_lucario_proto_depIdxs,
+		MessageInfos:      file_lucario_proto_msgTypes,
 	}.Build()
 	File_lucario_proto = out.File
 	file_lucario_proto_goTypes = nil

@@ -11,9 +11,9 @@ Lucario **不直接连接推理引擎**。SGLang 推理引擎先通过 ZMQ PUB �
 - Lucario 内部的 KV Cache Layer A→F 已接入主启动流程，包括事件解码、序列校验、内存索引、Redis Sink、启动恢复和 Kafka 追平。
 - Kubernetes Discovery 已实现，维护本进程的推理实例列表。
 - `MatchPrefix` 内存查询能力已在 `pkg/kvcache` 实现，但尚未通过 HTTP 或 gRPC 对外暴露。
-- HTTP 当前只提供 `/healthz` 和内嵌前端；没有 `/v1` 业务路由。
-- gRPC 已注册空的 `LucarioService`，proto 暂无 RPC method。
-- collector 可以生产 `engine_metrics` typed envelope；Lucario 已能识别并路由，但 Metrics handler 仍为空实现。
+- HTTP 提供 `/healthz`、EngineMetrics 历史查询和内嵌前端。
+- gRPC 提供模型当前 EngineMetrics 查询。
+- collector 生产的 `engine_metrics` typed envelope 使用 `{cluster_name,pod_uid}` 匹配 Discovery；Leader 保存当前快照并写入 Redis 历史。
 
 对 Lucario 而言，Kafka 是可重放的持久化输入和恢复事实源（source of truth）；事件的原始生产者是推理引擎，Kafka 记录由 `llm-engine-collector` 生产。Redis 是 Lucario 自用的恢复 snapshot，不在在线查询路径上，也不面向其他项目提供数据。
 
@@ -50,8 +50,8 @@ Redis ◄─► snapshot + cursor ───────┤
                                     │    D 内存 PrefixHash 索引
                                     │    E Redis Sink（同步持久化）
                                     │    F Kafka Catch-Up / Ready Gate
-                                    ├──► HTTP : /healthz + 内嵌前端
-                                    └──► KESS gRPC : 空 LucarioService
+                                    ├──► HTTP : /healthz + Metrics 历史 + 内嵌前端
+                                    └──► KESS gRPC : 当前 Metrics
 
 在线 MatchPrefix ─────────────────► Layer D 内存索引（当前仅包内能力）
 ```
