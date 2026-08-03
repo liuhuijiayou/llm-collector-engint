@@ -16,6 +16,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // Retry 会阻塞当前 partition，直到 Redis 恢复或 Consumer 关闭。不能在固定
@@ -28,7 +29,7 @@ const (
 type Consumer struct {
 	consumer           fwkafka.KsKafkaConsumer
 	handleKV           func(events.KafkaKVEventMessage, bool) events.Result
-	handleMetrics      func(events.KafkaKVEventMessage, bool) events.Result
+	handleMetrics      func(events.KafkaEngineMetricsEventMessage, bool) events.Result
 	isLeader           func() bool
 	closing            atomic.Bool
 	started            chan struct{}
@@ -186,21 +187,31 @@ type preparedEvent struct {
 
 func (c *Consumer) prepare(value []byte) preparedEvent {
 	// Layer A：解码 msgpack 传输信封并校验传输层不变量。
-	msg, err := events.DecodeMessage(value)
+	envelope, err := events.DecodeMessage(value)
 	if err != nil {
 		return preparedEvent{dropErr: err}
 	}
-	if err := msg.Validate(); err != nil {
-		return preparedEvent{dropErr: err}
-	}
-	switch route := events.RouteOf(msg); route {
+	switch envelope.Type {
 	case events.TypeKV:
+		var msg events.KafkaKVEventMessage
+		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
+			return preparedEvent{dropErr: fmt.Errorf("decode kv event: %w", err)}
+		}
+		if err := msg.Validate(); err != nil {
+			return preparedEvent{dropErr: err}
+		}
 		return preparedEvent{typeName: events.TypeKV, handle: func() events.Result { return c.handleKV(msg, c.isLeader()) }}
-	case events.TypeMetrics:
-		// collector 的 engine_metrics typed envelope 会被 Layer A 归一化到此路由。
-		return preparedEvent{typeName: events.TypeMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
+	case events.TypeEngineMetrics:
+		var msg events.KafkaEngineMetricsEventMessage
+		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
+			return preparedEvent{dropErr: fmt.Errorf("decode engine metrics event: %w", err)}
+		}
+		if err := msg.Validate(); err != nil {
+			return preparedEvent{dropErr: err}
+		}
+		return preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
 	default:
-		return preparedEvent{dropErr: fmt.Errorf("unknown transport route %q", route)}
+		return preparedEvent{dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}
 	}
 }
 

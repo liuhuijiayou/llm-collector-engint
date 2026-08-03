@@ -156,14 +156,19 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 			got = append(got, isLeader)
 			return events.Result{Disposition: events.Ack}
 		},
-		handleMetrics: func(_ events.KafkaKVEventMessage, isLeader bool) events.Result {
+		handleMetrics: func(_ events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
 			got = append(got, isLeader)
 			return events.Result{Disposition: events.Ack}
 		},
 	}
 	kv := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeKV), Payload: []byte("batch")}))
-	metrics := c.prepare(mustEncode(t, events.KafkaKVEventMessage{ClusterName: "cluster-a", PodUID: "uid-a", Topic: []byte(events.TypeMetrics), Payload: []byte("batch")}))
-	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeMetrics {
+	metrics := c.prepare(mustEncodeValue(t, map[string]any{
+		"type": events.TypeEngineMetrics,
+		"event": events.KafkaEngineMetricsEventMessage{
+			ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: "2026-08-03T00:00:00Z",
+		},
+	}))
+	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeEngineMetrics {
 		t.Fatalf("routes = %q, %q", kv.typeName, metrics.typeName)
 	}
 	leader = true
@@ -185,11 +190,15 @@ func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
 }
 
 func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
+	var gotMetrics events.KafkaEngineMetricsEventMessage
 	c := &Consumer{
-		stop:          make(chan struct{}),
-		isLeader:      func() bool { return true },
-		handleKV:      func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
-		handleMetrics: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+		stop:     make(chan struct{}),
+		isLeader: func() bool { return true },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} },
+		handleMetrics: func(msg events.KafkaEngineMetricsEventMessage, _ bool) events.Result {
+			gotMetrics = msg
+			return events.Result{Disposition: events.Ack}
+		},
 	}
 	kv := c.prepare(mustEncodeValue(t, map[string]any{
 		"type": events.TypeKV,
@@ -212,8 +221,12 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	if kv.dropErr != nil || kv.typeName != events.TypeKV {
 		t.Fatalf("typed kv prepare = %q, %v", kv.typeName, kv.dropErr)
 	}
-	if metrics.dropErr != nil || metrics.typeName != events.TypeMetrics {
+	if metrics.dropErr != nil || metrics.typeName != events.TypeEngineMetrics {
 		t.Fatalf("typed metrics prepare = %q, %v", metrics.typeName, metrics.dropErr)
+	}
+	metrics.handle()
+	if gotMetrics.ClusterName != "cluster-a" || gotMetrics.PodUID != "uid-a" || gotMetrics.Status != "ok" {
+		t.Fatalf("decoded metrics = %+v", gotMetrics)
 	}
 }
 

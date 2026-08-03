@@ -84,18 +84,14 @@ func New(ctx context.Context, client *lucarioredis.Client, discovered *discovery
 func (svc *Service) Retention() time.Duration { return svc.retention }
 
 // Handle updates the current snapshot and persists leader history.
-func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
-	var event events.MetricsEvent
-	if err := msgpack.Unmarshal(msg.Payload, &event); err != nil {
-		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("decode engine metrics event: %w", err)}
-	}
-	if err := event.Validate(); err != nil {
+func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
+	if err := msg.Validate(); err != nil {
 		return events.Result{Disposition: events.Drop, Err: err}
 	}
-	return svc.handle(event, isLeader)
+	return svc.handle(msg, isLeader)
 }
 
-func (svc *Service) handle(event events.MetricsEvent, isLeader bool) events.Result {
+func (svc *Service) handle(event events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
 	observedAt, err := time.Parse(time.RFC3339Nano, event.ObservedAt)
 	if err != nil {
 		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("invalid observed_at: %w", err)}

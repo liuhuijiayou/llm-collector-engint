@@ -9,7 +9,6 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/go-redis/redis/v7"
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 type staticDiscovery struct {
@@ -39,10 +38,10 @@ func TestCurrentKeepsNewestObservation(t *testing.T) {
 	family := map[string]events.MetricFamily{
 		"sglang:load0": {Type: "gauge", Samples: []events.MetricSample{{Value: math.Inf(1)}}},
 	}
-	handleEvent(t, svc, events.MetricsEvent{
+	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano), Status: "ok", Metrics: family,
 	})
-	handleEvent(t, svc, events.MetricsEvent{
+	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano), Status: "old",
 	})
 
@@ -64,7 +63,7 @@ func TestFutureObservationUsesLucarioTime(t *testing.T) {
 		current:   make(map[discovery.InstanceKey]Snapshot),
 		now:       func() time.Time { return now },
 	}
-	handleEvent(t, svc, events.MetricsEvent{
+	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(time.Hour).Format(time.RFC3339Nano),
 	})
 	current := svc.Current("model-a", time.Second)
@@ -82,7 +81,7 @@ func TestCurrentDoesNotUseRedisRetention(t *testing.T) {
 		current:   make(map[discovery.InstanceKey]Snapshot),
 		now:       func() time.Time { return now },
 	}
-	handleEvent(t, svc, events.MetricsEvent{
+	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano),
 	})
 	if current := svc.Current("model-a", time.Minute); len(current) != 1 {
@@ -125,13 +124,10 @@ func TestStoreFailureDropsWithoutRetry(t *testing.T) {
 		current:   make(map[discovery.InstanceKey]Snapshot),
 		now:       func() time.Time { return now },
 	}
-	payload, err := msgpack.Marshal(events.MetricsEvent{
+	event := events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	result := svc.Handle(events.KafkaKVEventMessage{Payload: payload}, true)
+	result := svc.Handle(event, true)
 	if result.Disposition != events.Drop || result.Err == nil {
 		t.Fatalf("Handle() = %+v", result)
 	}
@@ -155,7 +151,7 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	first := now.Add(-2 * time.Second).UnixMilli()
 	second := now.Add(-time.Second).UnixMilli()
 	for observedMs, status := range map[int64]string{first: "first", second: "second"} {
-		result := handleResult(t, svc, events.MetricsEvent{
+		result := handleResult(t, svc, events.KafkaEngineMetricsEventMessage{
 			ClusterName: "cluster-a", PodUID: "uid-a",
 			ObservedAt: time.UnixMilli(observedMs).Format(time.RFC3339Nano), Status: status,
 		}, true)
@@ -186,7 +182,7 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	}
 }
 
-func handleEvent(t *testing.T, svc *Service, event events.MetricsEvent) {
+func handleEvent(t *testing.T, svc *Service, event events.KafkaEngineMetricsEventMessage) {
 	t.Helper()
 	result := handleResult(t, svc, event, false)
 	if result.Disposition != events.Ack || result.Err != nil {
@@ -194,13 +190,9 @@ func handleEvent(t *testing.T, svc *Service, event events.MetricsEvent) {
 	}
 }
 
-func handleResult(t *testing.T, svc *Service, event events.MetricsEvent, isLeader bool) events.Result {
+func handleResult(t *testing.T, svc *Service, event events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
 	t.Helper()
-	payload, err := msgpack.Marshal(event)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return svc.Handle(events.KafkaKVEventMessage{Payload: payload}, isLeader)
+	return svc.Handle(event, isLeader)
 }
 
 func TestIndexMemberAndKeys(t *testing.T) {
