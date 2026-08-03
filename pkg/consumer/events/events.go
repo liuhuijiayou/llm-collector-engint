@@ -79,7 +79,6 @@ type KafkaEngineMetricsEventMessage struct {
 	ClusterName string                  `msgpack:"cluster_name"`
 	PodUID      string                  `msgpack:"pod_uid"`
 	ObservedAt  string                  `msgpack:"observed_at"`
-	Status      string                  `msgpack:"status"`
 	Metrics     map[string]MetricFamily `msgpack:"metrics"`
 }
 

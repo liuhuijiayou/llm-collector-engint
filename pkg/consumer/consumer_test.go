@@ -148,7 +148,7 @@ func TestDispatchDropsInvalidEvents(t *testing.T) {
 			"type": events.TypeKV, "event": "not-an-object",
 		}),
 		"typed metrics missing identity": mustEncodeValue(t, map[string]any{
-			"type": events.TypeEngineMetrics, "event": map[string]any{"status": "ok"},
+			"type": events.TypeEngineMetrics, "event": map[string]any{},
 		}),
 		"malformed typed metrics": mustEncodeValue(t, map[string]any{
 			"type": events.TypeEngineMetrics, "event": "not-an-object",
@@ -230,7 +230,6 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 			"cluster_name": "cluster-a",
 			"pod_uid":      "uid-a",
 			"observed_at":  "2026-08-03T00:00:00Z",
-			"status":       "ok",
 			"metrics":      map[string]any{},
 		},
 	}))
@@ -245,7 +244,7 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 		t.Fatalf("normalized KV identity = %q", gotKV.InstanceName)
 	}
 	metrics.handle()
-	if gotMetrics.ClusterName != "cluster-a" || gotMetrics.PodUID != "uid-a" || gotMetrics.Status != "ok" {
+	if gotMetrics.ClusterName != "cluster-a" || gotMetrics.PodUID != "uid-a" || gotMetrics.Metrics == nil {
 		t.Fatalf("decoded metrics = %+v", gotMetrics)
 	}
 }

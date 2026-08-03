@@ -65,7 +65,6 @@ Kafka record value 必须是 MsgPack 编码的 typed envelope。
     "cluster_name": string,
     "pod_uid": string,
     "observed_at": string,
-    "status": string,
     "metrics": map
   }
 }

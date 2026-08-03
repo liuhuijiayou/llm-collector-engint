@@ -124,7 +124,6 @@ func TestDecodeCollectorTypedEngineMetricsEnvelope(t *testing.T) {
 		"cluster_name": "cluster-a",
 		"pod_uid":      "uid-a",
 		"observed_at":  "2026-08-03T00:00:00Z",
-		"status":       "ok",
 		"metrics":      map[string]any{},
 	}
 	encoded, err := msgpack.Marshal(map[string]any{"type": TypeEngineMetrics, "event": event})
@@ -139,7 +138,7 @@ func TestDecodeCollectorTypedEngineMetricsEnvelope(t *testing.T) {
 	if err := msgpack.Unmarshal(got.Event, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeEngineMetrics || decoded.ClusterName != "cluster-a" || decoded.PodUID != "uid-a" || decoded.Status != "ok" {
+	if got.Type != TypeEngineMetrics || decoded.ClusterName != "cluster-a" || decoded.PodUID != "uid-a" || decoded.Metrics == nil {
 		t.Fatalf("typed metrics message = %+v", decoded)
 	}
 }

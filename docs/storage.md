@@ -9,7 +9,7 @@ lucario:metrics:{model}:{cluster}:{pod_uid}:data:{observed_ms}
 lucario:metrics:{model}:index
 ```
 
-- Data 是 MsgPack String，保存 `{status,metrics}`，TTL 为 retention 加 5 分钟。
+- Data 是 MsgPack String，保存 `{metrics}`，TTL 为 retention 加 5 分钟。
 - Index 是 ZSet，score 为 `observed_ms`，member 为 `cluster/pod_uid/observed_ms`。
 - 每次写入在一个 Redis 事务中执行 SET、ZADD、过期索引清理和 EXPIRE。
 - 超过 retention 的迟到事件不写入；查询遇到已过期或无效数据时跳过。

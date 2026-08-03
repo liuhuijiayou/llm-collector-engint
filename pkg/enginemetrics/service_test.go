@@ -39,18 +39,26 @@ func TestCurrentKeepsNewestObservation(t *testing.T) {
 		"sglang:load0": {Type: "gauge", Samples: []events.MetricSample{{Value: math.Inf(1)}}},
 	}
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
-		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano), Status: "ok", Metrics: family,
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano), Metrics: family,
 	})
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
-		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano), Status: "old",
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano),
 	})
 
 	current := svc.Current("model-a", 15*time.Second)
-	if len(current) != 1 || current[0].Status != "ok" || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {
+	if len(current) != 1 || current[0].ObservedMs != now.Add(-time.Second).UnixMilli() || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {
 		t.Fatalf("Current() = %+v", current)
 	}
 	if got := svc.Current("model-a", 500*time.Millisecond); len(got) != 1 || got[0].Metrics != nil {
 		t.Fatalf("stale Current() = %+v", got)
+	}
+
+	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
+		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Format(time.RFC3339Nano), Metrics: map[string]events.MetricFamily{},
+	})
+	current = svc.Current("model-a", 500*time.Millisecond)
+	if len(current) != 1 || current[0].ObservedMs != now.UnixMilli() || current[0].Metrics == nil || len(current[0].Metrics) != 0 {
+		t.Fatalf("empty Current() = %+v", current)
 	}
 }
 
@@ -150,10 +158,10 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 
 	first := now.Add(-2 * time.Second).UnixMilli()
 	second := now.Add(-time.Second).UnixMilli()
-	for observedMs, status := range map[int64]string{first: "first", second: "second"} {
+	for _, observedMs := range []int64{first, second} {
 		result := handleResult(t, svc, events.KafkaEngineMetricsEventMessage{
 			ClusterName: "cluster-a", PodUID: "uid-a",
-			ObservedAt: time.UnixMilli(observedMs).Format(time.RFC3339Nano), Status: status,
+			ObservedAt: time.UnixMilli(observedMs).Format(time.RFC3339Nano),
 		}, true)
 		if result.Disposition != events.Ack || result.Err != nil {
 			t.Fatalf("Handle() = %+v", result)
@@ -170,14 +178,14 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].Status != "first" || page.NextCursor == "" {
+	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].ObservedMs != first || page.NextCursor == "" {
 		t.Fatalf("first page = %+v", page)
 	}
 	page, err = svc.History("model-a", now.Add(-3*time.Second).UnixMilli(), now.UnixMilli(), 1, page.NextCursor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].Status != "second" || page.NextCursor != "" {
+	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].ObservedMs != second || page.NextCursor != "" {
 		t.Fatalf("second page = %+v", page)
 	}
 }

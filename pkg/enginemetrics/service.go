@@ -24,13 +24,11 @@ const currentCleanupInterval = 5 * time.Minute
 type Snapshot struct {
 	Instance   discovery.Instance
 	ObservedMs int64
-	Status     string
 	Metrics    map[string]events.MetricFamily
 }
 
 type Observation struct {
 	ObservedMs int64                          `json:"observed_ms"`
-	Status     string                         `json:"status"`
 	Metrics    map[string]events.MetricFamily `json:"metrics"`
 }
 
@@ -49,7 +47,6 @@ type HistoryPage struct {
 }
 
 type storedObservation struct {
-	Status  string                         `msgpack:"status"`
 	Metrics map[string]events.MetricFamily `msgpack:"metrics"`
 }
 
@@ -107,7 +104,7 @@ func (svc *Service) handle(event events.KafkaEngineMetricsEventMessage, isLeader
 	}
 
 	observedMs := observedAt.UnixMilli()
-	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Status: event.Status, Metrics: event.Metrics}
+	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: event.Metrics}
 	key := discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 
 	svc.mu.Lock()
@@ -255,7 +252,7 @@ func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor stri
 			history = &InstanceHistory{Cluster: ref.cluster, PodUID: ref.podUID}
 			grouped[key] = history
 		}
-		history.Observations = append(history.Observations, Observation{ObservedMs: ref.observedMs, Status: stored.Status, Metrics: stored.Metrics})
+		history.Observations = append(history.Observations, Observation{ObservedMs: ref.observedMs, Metrics: stored.Metrics})
 	}
 	for _, history := range grouped {
 		page.Instances = append(page.Instances, *history)
@@ -279,7 +276,7 @@ func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor stri
 }
 
 func (svc *Service) store(snapshot Snapshot, now time.Time) error {
-	payload, err := msgpack.Marshal(storedObservation{Status: snapshot.Status, Metrics: snapshot.Metrics})
+	payload, err := msgpack.Marshal(storedObservation{Metrics: snapshot.Metrics})
 	if err != nil {
 		return fmt.Errorf("encode metrics data: %w", err)
 	}

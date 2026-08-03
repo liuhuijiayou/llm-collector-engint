@@ -43,7 +43,6 @@
     "cluster_name": string,
     "pod_uid": string,
     "observed_at": string,
-    "status": string,
     "metrics": {
       <metric_name>: {
         "type": string,
@@ -65,24 +64,15 @@
 | `type` | string | 固定为 `engine_metrics` |
 | `event.cluster_name` | string | 采集器启动时读取的 `CLUSTER_NAME` 环境变量 |
 | `event.pod_uid` | string | 被采集的 Pod UID |
-| `event.observed_at` | string | HTTP 请求得到响应或失败时记录的观测时间，UTC，格式为 `YYYY-MM-DDTHH:mm:ss.SSSZ` |
-| `event.status` | string | `scraped`、`partial_scraped` 或 `failed` |
-| `event.metrics` | map | 指标名到指标族的映射；采集失败时为空 map |
+| `event.observed_at` | string | HTTP 请求成功得到响应时记录的观测时间，UTC，格式为 `YYYY-MM-DDTHH:mm:ss.SSSZ` |
+| `event.metrics` | map | 成功解析的指标名到指标族的映射；响应不含目标指标时为空 map |
 | `event.metrics.*.type` | string | `gauge`、`counter` 或 `untyped` |
 | `event.metrics.*.samples` | array | 指标族中的样本列表 |
 | `event.metrics.*.samples[].value` | float64 | 样本值 |
 | `event.metrics.*.samples[].labels` | map[string]string | 样本标签 |
 | `event.metrics.*.samples[].timestamp` | int64，可选 | Prometheus 样本时间戳，Unix 毫秒；源数据无时间戳时不编码该字段 |
 
-状态含义：
-
-| 状态 | 含义 |
-| --- | --- |
-| `scraped` | 请求成功，响应中出现的目标指标族均解析成功；响应不含目标指标时也属于此状态 |
-| `partial_scraped` | 至少一个目标指标族解析成功，同时至少一个解析失败或类型不受支持 |
-| `failed` | 请求失败、HTTP 状态码非 200、响应读取失败，或响应中出现的目标指标族全部解析失败 |
-
-采集失败原因只用于采集器日志和 Prometheus 指标，不包含在 Kafka 消息中。
+请求失败、HTTP 状态码非 200、响应读取失败、指标解析失败或指标类型不受支持时不发送 Kafka 消息。失败原因只用于采集器日志和 Prometheus 指标。
 
 ## Partition Selector
 

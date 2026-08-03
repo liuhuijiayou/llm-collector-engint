@@ -22,7 +22,7 @@ func TestJSONHistoryConvertsNonFiniteValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(encoded) != `{"model":"","from_ms":0,"to_ms":0,"instances":[{"cluster":"","pod_uid":"","observations":[{"observed_ms":0,"status":"","metrics":{"load":{"type":"","samples":[{"value":null,"labels":null},{"value":1.5,"labels":null}]}}}]}]}` {
+	if string(encoded) != `{"model":"","from_ms":0,"to_ms":0,"instances":[{"cluster":"","pod_uid":"","observations":[{"observed_ms":0,"metrics":{"load":{"type":"","samples":[{"value":null,"labels":null},{"value":1.5,"labels":null}]}}}]}]}` {
 		t.Fatalf("JSON = %s", encoded)
 	}
 }

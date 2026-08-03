@@ -111,7 +111,6 @@ type historyInstanceResponse struct {
 
 type observationResponse struct {
 	ObservedMs int64                           `json:"observed_ms"`
-	Status     string                          `json:"status"`
 	Metrics    map[string]metricFamilyResponse `json:"metrics"`
 }
 
@@ -139,7 +138,6 @@ func jsonHistoryPage(page enginemetrics.HistoryPage) historyResponse {
 		for _, observation := range instance.Observations {
 			converted.Observations = append(converted.Observations, observationResponse{
 				ObservedMs: observation.ObservedMs,
-				Status:     observation.Status,
 				Metrics:    jsonMetricFamilies(observation.Metrics),
 			})
 		}
