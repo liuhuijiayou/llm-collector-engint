@@ -6,13 +6,13 @@ import "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
 // StageClearRank 计算 delta，交给 Layer E 持久化成功后，才调用这里的方法修改
 // 正式内存；最后再提交 Layer C cursor。
 type Applier interface {
-	ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error)
-	ClearRank(worker WorkerKey) (StagedDelta, error)
+	ApplyBatch(modelName string, worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error)
+	ClearRank(modelName string, worker WorkerKey) (StagedDelta, error)
 }
 
 // PrefixReader 是 Layer D 的最长连续前缀查询能力。
 type PrefixReader interface {
-	MatchPrefix(hashes []PrefixHash) PrefixMatchResult
+	MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult
 }
 
 // Sink 是 Layer E 对 Layer D 暴露的持久化能力。

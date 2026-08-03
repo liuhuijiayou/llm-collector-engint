@@ -110,7 +110,7 @@ func (s *Sink) Flush(delta kvcache.StagedDelta) error {
 		return nil
 	}
 
-	shard := &s.shards[shardIndex(delta.Worker, len(s.shards))]
+	shard := &s.shards[shardIndex(delta.ModelName, delta.Worker, len(s.shards))]
 	shard.Lock()
 	defer shard.Unlock()
 
@@ -121,13 +121,16 @@ func (s *Sink) Flush(delta kvcache.StagedDelta) error {
 		s.metrics.flushFailed.Add(1)
 		return err
 	}
-	s.sampleWorkerSet(delta.Worker)
+	s.sampleWorkerSet(delta.ModelName, delta.Worker)
 	return nil
 }
 
 // validateDelta 防止过程型 delta 再次进入 Sink。Sink 只接受 batch 执行后的
 // 最终差分：同一 placement 不能既 Put 又 Drop，整个节点被删除后也不能再 Put。
 func validateDelta(delta kvcache.StagedDelta) error {
+	if delta.ModelName == "" {
+		return fmt.Errorf("%w: model name is required", ErrInvalidDelta)
+	}
 	type placementKey struct {
 		hash   kvcache.PrefixHash
 		medium string
@@ -180,8 +183,10 @@ func isEmpty(delta kvcache.StagedDelta) bool {
 }
 
 // shardIndex 把 worker 映射到固定分片，保证同一 worker 串行。
-func shardIndex(worker kvcache.WorkerKey, shards int) int {
+func shardIndex(modelName string, worker kvcache.WorkerKey, shards int) int {
 	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(modelName))
+	_, _ = hasher.Write([]byte{0})
 	_, _ = hasher.Write([]byte(worker.InstanceName))
 	_, _ = hasher.Write([]byte{byte(worker.AttnDPRank), byte(worker.AttnDPRank >> 8)})
 	return int(hasher.Sum32() % uint32(shards))
@@ -237,14 +242,14 @@ func (s *Sink) flushOnce(delta kvcache.StagedDelta) error {
 			return err
 		}
 		expiresAt := time.Now().Add(s.cfg.CursorTTL).Unix()
-		if err := s.commands.Set(s.keys.cursor(delta.Worker), encodeCursor(delta.CursorState, delta.SeqHi), s.cfg.CursorTTL).Err(); err != nil {
+		if err := s.commands.Set(s.keys.cursor(delta.ModelName, delta.Worker), encodeCursor(delta.CursorState, delta.SeqHi), s.cfg.CursorTTL).Err(); err != nil {
 			return err
 		}
-		if err := s.commands.ZAdd(s.keys.cursorWorkers(), &redis.Z{Score: float64(expiresAt), Member: member}).Err(); err != nil {
+		if err := s.commands.ZAdd(s.keys.cursorWorkers(delta.ModelName), &redis.Z{Score: float64(expiresAt), Member: member}).Err(); err != nil {
 			return err
 		}
 		// 注册表成员没有独立 TTL，通过 score 顺手回收；失败则重试整批幂等写。
-		return s.commands.ZRemRangeByScore(s.keys.cursorWorkers(), "-inf", strconv.FormatInt(time.Now().Unix(), 10)).Err()
+		return s.commands.ZRemRangeByScore(s.keys.cursorWorkers(delta.ModelName), "-inf", strconv.FormatInt(time.Now().Unix(), 10)).Err()
 	}
 	return nil
 }
@@ -253,17 +258,18 @@ func (s *Sink) flushOnce(delta kvcache.StagedDelta) error {
 // cursor 不在这里入队，它必须等本函数产生的全部命令成功后再单独写入。
 func (s *Sink) queueData(pipeline pipeliner, delta kvcache.StagedDelta) error {
 	worker := delta.Worker
-	workerKey := s.keys.worker(worker)
+	workerKey := s.keys.worker(delta.ModelName, worker)
 
 	member, err := workerMember(worker)
 	if err != nil {
 		return err
 	}
+	pipeline.SAdd(s.keys.models(), delta.ModelName)
 
 	// 净差分中 Drop 与 Put 的 placement 互不重叠。先 Drop 再 Put，使得同一
 	// hash 上的 medium 替换最终以 Put 的 SADD 恢复 worker 反向索引。
 	for _, drop := range delta.Drops {
-		nodeKey := s.keys.node(drop.Hash)
+		nodeKey := s.keys.node(delta.ModelName, drop.Hash)
 		fields := make([]string, 0, len(drop.Media))
 		for _, medium := range drop.Media {
 			field, err := placementField(worker, medium)
@@ -290,20 +296,20 @@ func (s *Sink) queueData(pipeline pipeliner, delta kvcache.StagedDelta) error {
 		if err != nil {
 			return err
 		}
-		nodeKey := s.keys.node(put.Hash)
+		nodeKey := s.keys.node(delta.ModelName, put.Hash)
 		// __parent 与 placement 一起写：节点首次创建时需要 parent，
 		// 后续重复写入的值必然相同（Layer D 已校验 parent 一致性），
 		// 因此无需 NX 之类的条件写。
 		pipeline.HSet(nodeKey, parentField, encodeParent(put.ParentHash),
 			field, encodeTimestamp(put.UpdatedAt.Unix()))
 		pipeline.SAdd(workerKey, strconv.FormatInt(int64(put.Hash), 10))
-		pipeline.SAdd(s.keys.workers(), member)
+		pipeline.SAdd(s.keys.workers(delta.ModelName), member)
 	}
 
 	if delta.Cleared {
 		// 反向索引整体删除，并从注册表移除该 worker。
 		pipeline.Del(workerKey)
-		pipeline.SRem(s.keys.workers(), member)
+		pipeline.SRem(s.keys.workers(delta.ModelName), member)
 	}
 
 	s.metrics.observeBatch(len(delta.Puts) + len(delta.Drops))
@@ -320,7 +326,7 @@ func (s *Sink) reclaimEmptyNodes(delta kvcache.StagedDelta) error {
 		if drop.NodeRemoved {
 			continue
 		}
-		nodeKey := s.keys.node(drop.Hash)
+		nodeKey := s.keys.node(delta.ModelName, drop.Hash)
 		length, err := s.commands.HLen(nodeKey).Result()
 		if err != nil {
 			return err
@@ -336,7 +342,7 @@ func (s *Sink) reclaimEmptyNodes(delta kvcache.StagedDelta) error {
 }
 
 // sampleWorkerSet 周期性采样反向索引大小，为 Big Set 拆分决策提供数据。
-func (s *Sink) sampleWorkerSet(worker kvcache.WorkerKey) {
+func (s *Sink) sampleWorkerSet(modelName string, worker kvcache.WorkerKey) {
 	if s.cfg.WorkerSetSampleRate <= 0 {
 		return
 	}
@@ -347,7 +353,7 @@ func (s *Sink) sampleWorkerSet(worker kvcache.WorkerKey) {
 	if !shouldSample {
 		return
 	}
-	size, err := s.commands.SCard(s.keys.worker(worker)).Result()
+	size, err := s.commands.SCard(s.keys.worker(modelName, worker)).Result()
 	if err != nil {
 		return
 	}

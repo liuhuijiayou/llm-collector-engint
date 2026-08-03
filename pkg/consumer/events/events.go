@@ -43,6 +43,8 @@ type Result struct {
 // KafkaKVEventMessage 是 Layer A 传输信封（msgpack 编码），与生产端契约一一对应。
 // collector 不解析/修改 Payload，直接透传给 Kafka，由消费端（Lucario）负责解码。
 type KafkaKVEventMessage struct {
+	// ModelName 是 KV 索引所属的模型命名空间。
+	ModelName string `msgpack:"model_name"`
 	// InstanceName —— Lucario 内部使用的 KV 流身份。历史消息直接携带该字段；
 	// 新 typed KV 消息由 Layer A 根据 ClusterName 和 PodUID 规范化生成。
 	InstanceName string `msgpack:"instance_name"`

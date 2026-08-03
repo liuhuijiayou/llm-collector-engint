@@ -1,6 +1,7 @@
 package kvsink
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -38,28 +39,48 @@ type keyspace struct {
 func newKeyspace(prefix string) keyspace { return keyspace{prefix: prefix} }
 
 // node 返回某个 PrefixHash 的节点 Hash key。
-func (k keyspace) node(hash kvcache.PrefixHash) string {
-	return k.prefix + "kv:node:" + strconv.FormatInt(int64(hash), 10)
+func encodeModelName(modelName string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(modelName))
+}
+
+func decodeModelName(encoded string) (string, error) {
+	value, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("kvsink: malformed model name %q: %w", encoded, err)
+	}
+	return string(value), nil
+}
+
+func (k keyspace) modelPrefix(modelName string) string {
+	return k.prefix + "kv:model:" + encodeModelName(modelName) + ":"
+}
+
+func (k keyspace) node(modelName string, hash kvcache.PrefixHash) string {
+	return k.modelPrefix(modelName) + "node:" + strconv.FormatInt(int64(hash), 10)
 }
 
 // worker 返回某个 worker 的反向索引 Set key。
 //
 // 该 Set 的首要职责是充当节点的枚举目录：kedis 禁用了全局 SCAN，
 // Layer F 只能靠它列出需要加载哪些 node。
-func (k keyspace) worker(w kvcache.WorkerKey) string {
-	return k.prefix + "kv:worker:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
+func (k keyspace) worker(modelName string, w kvcache.WorkerKey) string {
+	return k.modelPrefix(modelName) + "worker:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
 }
 
 // workers 返回 worker 注册表 Set key，成员是 workerMember 的编码结果。
-func (k keyspace) workers() string { return k.prefix + "kv:workers" }
+func (k keyspace) workers(modelName string) string { return k.modelPrefix(modelName) + "workers" }
+
+func (k keyspace) models() string { return k.prefix + "kv:models" }
 
 // cursorWorkers 返回带过期时间的 cursor worker 注册表 ZSet key。
-// score 是 cursor 的 Unix 过期秒，成员编码与 kv:workers 相同。
-func (k keyspace) cursorWorkers() string { return k.prefix + "kv:cursor-workers" }
+// score 是 cursor 的 Unix 过期秒，成员编码与模型级 workers 注册表相同。
+func (k keyspace) cursorWorkers(modelName string) string {
+	return k.modelPrefix(modelName) + "cursor-workers"
+}
 
 // cursor 返回某个 worker 的 Layer C 游标 key。
-func (k keyspace) cursor(w kvcache.WorkerKey) string {
-	return k.prefix + "kv:cursor:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
+func (k keyspace) cursor(modelName string, w kvcache.WorkerKey) string {
+	return k.modelPrefix(modelName) + "cursor:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
 }
 
 // leaderEpoch 返回 leader epoch key，首版仅用于观测。
@@ -184,8 +205,9 @@ func decodeCursor(value string) (string, uint64, error) {
 }
 
 // parseNodeHash 从节点 key 中还原 PrefixHash。
-func parseNodeHash(prefix, key string) (kvcache.PrefixHash, error) {
-	trimmed := strings.TrimPrefix(key, prefix+"kv:node:")
+func parseNodeHash(prefix, modelName, key string) (kvcache.PrefixHash, error) {
+	keyPrefix := newKeyspace(prefix).modelPrefix(modelName) + "node:"
+	trimmed := strings.TrimPrefix(key, keyPrefix)
 	if trimmed == key {
 		return 0, fmt.Errorf("kvsink: key %q is not a node key", key)
 	}

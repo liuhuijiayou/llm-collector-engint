@@ -36,7 +36,7 @@ func TestReconcileRepairsMissingReverseIndex(t *testing.T) {
 	if report.counts()[KindMissingReverse] != 1 {
 		t.Fatalf("counts=%v, want one missing_reverse", report.counts())
 	}
-	if err := kvcache.NewCache().Restore(nodes, workerHashes); err != nil {
+	if err := kvcache.NewCache().Restore(testModelName, nodes, workerHashes); err != nil {
 		t.Fatalf("repaired snapshot still violates invariants: %v", err)
 	}
 }
@@ -138,7 +138,7 @@ func TestReconcileAlwaysYieldsRestorableSnapshot(t *testing.T) {
 
 	reconcile(nodes, workerHashes, newReport())
 
-	if err := kvcache.NewCache().Restore(nodes, workerHashes); err != nil {
+	if err := kvcache.NewCache().Restore(testModelName, nodes, workerHashes); err != nil {
 		t.Fatalf("reconciled snapshot must be restorable: %v", err)
 	}
 }

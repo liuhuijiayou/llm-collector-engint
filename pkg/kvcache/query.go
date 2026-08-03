@@ -4,14 +4,35 @@ import "sort"
 
 // MatchPrefix 返回每个 worker 从 hashes[0] 开始的最长连续匹配长度。
 // 查询持有读锁，因此只能看到完整 batch 应用前或应用后的状态。
-func (c *Cache) MatchPrefix(hashes []PrefixHash) PrefixMatchResult {
+func (c *Cache) MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult {
 	if len(hashes) == 0 {
 		return PrefixMatchResult{}
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	model, ok := c.findModel(modelName)
+	if !ok {
+		return PrefixMatchResult{}
+	}
+	model.mu.RLock()
+	result := model.matchPrefixLocked(hashes)
+	model.mu.RUnlock()
 
+	for index := range result.Matches {
+		sort.Strings(result.Matches[index].Media)
+	}
+	sort.Slice(result.Matches, func(i, j int) bool {
+		left, right := result.Matches[i].Worker, result.Matches[j].Worker
+		if left.InstanceName != right.InstanceName {
+			return left.InstanceName < right.InstanceName
+		}
+		return left.AttnDPRank < right.AttnDPRank
+	})
+	return result
+}
+
+// matchPrefixLocked 只读取模型索引并返回完全独立的结果；排序等纯结果处理在
+// 释放读锁后完成，以缩短写入等待时间。
+func (c *ModelCache) matchPrefixLocked(hashes []PrefixHash) PrefixMatchResult {
 	first := c.nodes[hashes[0]]
 	if first == nil {
 		return PrefixMatchResult{}
@@ -56,16 +77,8 @@ func (c *Cache) MatchPrefix(hashes []PrefixHash) PrefixMatchResult {
 
 	result := PrefixMatchResult{Matches: make([]WorkerPrefixMatch, 0, len(matches))}
 	for _, match := range matches {
-		match.Media = cloneStrings(match.Media)
 		result.Matches = append(result.Matches, match)
 	}
-	sort.Slice(result.Matches, func(i, j int) bool {
-		left, right := result.Matches[i].Worker, result.Matches[j].Worker
-		if left.InstanceName != right.InstanceName {
-			return left.InstanceName < right.InstanceName
-		}
-		return left.AttnDPRank < right.AttnDPRank
-	})
 	return result
 }
 
@@ -84,7 +97,6 @@ func placementsByWorker(node *PrefixNode) map[WorkerKey][]string {
 		for value := range mediaSet {
 			media = append(media, value)
 		}
-		sort.Strings(media)
 		result[worker] = media
 	}
 	return result

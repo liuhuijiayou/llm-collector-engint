@@ -141,13 +141,18 @@ func (c *Coordinator) Stats() Stats {
 // 一旦消费者开始应用事件就无法再安全回填。
 func (c *Coordinator) LoadSnapshot(ctx context.Context) error {
 	c.phase.Store(int32(PhaseSnapshot))
+	if !c.cache.Empty() {
+		return fmt.Errorf("restore cache: kvcache Restore requires an empty cache")
+	}
 
 	result, err := c.loader.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("load snapshot: %w", err)
 	}
-	if err := c.cache.Restore(result.Nodes, result.WorkerHashes); err != nil {
-		return fmt.Errorf("restore cache: %w", err)
+	for modelName, model := range result.Models {
+		if err := c.cache.Restore(modelName, model.Nodes, model.WorkerHashes); err != nil {
+			return fmt.Errorf("restore cache model %q: %w", modelName, err)
+		}
 	}
 	// 游标必须与账本一起恢复：否则重放的第一条消息会命中
 	// StateUninitialized 分支被判成 Gap 并标记 Stale，之后所有增量都被忽略，

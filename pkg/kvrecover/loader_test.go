@@ -41,8 +41,12 @@ func newHarness(t *testing.T) *harness {
 
 // apply 把一个 batch 应用到 cache 并同步落到 Redis，模拟 leader 的完整写路径。
 func (h *harness) apply(t *testing.T, cache *kvcache.Cache, worker kvcache.WorkerKey, seq uint64, events ...kvevent.KVEvent) {
+	h.applyModel(t, cache, testModelName, worker, seq, events...)
+}
+
+func (h *harness) applyModel(t *testing.T, cache *kvcache.Cache, modelName string, worker kvcache.WorkerKey, seq uint64, events ...kvevent.KVEvent) {
 	t.Helper()
-	delta, err := cache.ApplyBatch(worker, kvevent.KVEventBatch{Events: events})
+	delta, err := cache.ApplyBatch(modelName, worker, kvevent.KVEventBatch{Events: events})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,9 +57,39 @@ func (h *harness) apply(t *testing.T, cache *kvcache.Cache, worker kvcache.Worke
 	}
 }
 
+func TestRoundTripRestoresMultipleModelsIndependently(t *testing.T) {
+	h := newHarness(t)
+	source := kvcache.NewCache()
+	workerA := kvcache.WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
+	workerB := kvcache.WorkerKey{InstanceName: "engine-b", AttnDPRank: 0}
+	parent := int64(999)
+	h.applyModel(t, source, "model-a", workerA, 1, stored([]int64{101}, nil, "GPU"))
+	h.applyModel(t, source, "model-b", workerB, 1, stored([]int64{101}, &parent, "CPU"))
+
+	result, err := h.loader.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Models) != 2 {
+		t.Fatalf("models=%v, want model-a and model-b", result.Models)
+	}
+	restored := kvcache.NewCache()
+	for modelName, model := range result.Models {
+		if err := restored.Restore(modelName, model.Nodes, model.WorkerHashes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if matches := restored.MatchPrefix("model-a", []kvcache.PrefixHash{101}).Matches; len(matches) != 1 || matches[0].Worker != workerA {
+		t.Fatalf("model-a matches=%+v", matches)
+	}
+	if matches := restored.MatchPrefix("model-b", []kvcache.PrefixHash{101}).Matches; len(matches) != 1 || matches[0].Worker != workerB {
+		t.Fatalf("model-b matches=%+v", matches)
+	}
+}
+
 func (h *harness) clear(t *testing.T, cache *kvcache.Cache, worker kvcache.WorkerKey, seq uint64) {
 	t.Helper()
-	delta, err := cache.ClearRank(worker)
+	delta, err := cache.ClearRank(testModelName, worker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,14 +133,14 @@ func TestRoundTripRestoresIdenticalState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := restored.Restore(result.Nodes, result.WorkerHashes); err != nil {
+	if err := restored.Restore(testModelName, testModelResult(result).Nodes, testModelResult(result).WorkerHashes); err != nil {
 		t.Fatal(err)
 	}
 
 	assertSameCache(t, source, restored)
 
 	// 链式匹配能力必须完整保留——这依赖 __parent 的正确往返。
-	matches := restored.MatchPrefix([]kvcache.PrefixHash{101, 102, 103}).Matches
+	matches := restored.MatchPrefix(testModelName, []kvcache.PrefixHash{101, 102, 103}).Matches
 	if len(matches) != 2 {
 		t.Fatalf("matches=%d, want 2", len(matches))
 	}
@@ -138,11 +172,11 @@ func TestRoundTripDistinguishesRootFromZeroParent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	root := result.Nodes[0]
+	root := testModelResult(result).Nodes[0]
 	if root == nil || root.ParentHash != nil {
 		t.Fatalf("node 0 parent=%v, want nil (root)", root.ParentHash)
 	}
-	child := result.Nodes[101]
+	child := testModelResult(result).Nodes[101]
 	if child == nil || child.ParentHash == nil || *child.ParentHash != 0 {
 		t.Fatalf("node 101 parent=%v, want 0", child.ParentHash)
 	}
@@ -159,7 +193,7 @@ func TestRoundTripRestoresCursorState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key := cursor.Key{InstanceName: "engine-1", AttnDPRank: 2}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-1", AttnDPRank: 2}
 	snapshot, exists := result.Cursors[key]
 	if !exists {
 		t.Fatal("cursor was not restored")
@@ -192,13 +226,13 @@ func TestRoundTripDoesNotResurrectClearedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Nodes) != 0 {
-		t.Fatalf("nodes=%d, want 0 after clear", len(result.Nodes))
+	if len(testModelResult(result).Nodes) != 0 {
+		t.Fatalf("nodes=%d, want 0 after clear", len(testModelResult(result).Nodes))
 	}
-	if len(result.WorkerHashes) != 0 {
-		t.Fatalf("workerHashes=%d, want 0 after clear", len(result.WorkerHashes))
+	if len(testModelResult(result).WorkerHashes) != 0 {
+		t.Fatalf("workerHashes=%d, want 0 after clear", len(testModelResult(result).WorkerHashes))
 	}
-	key := cursor.Key{InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}
+	key := cursor.Key{ModelName: testModelName, InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}
 	snapshot, exists := result.Cursors[key]
 	if !exists || snapshot.State != cursor.StateHealthy || snapshot.LastSequence != 12 {
 		t.Fatalf("clear cursor=%+v exists=%v, want healthy|12", snapshot, exists)
@@ -217,10 +251,13 @@ func TestLoadPrunesExpiredCursorWorkers(t *testing.T) {
 	worker := kvcache.WorkerKey{InstanceName: "expired-engine", AttnDPRank: 0}
 	member := "expired-engine|0"
 	keys := kvsink.NewKeys(testPrefix)
-	if err := h.client.Set(keys.Cursor(worker), "healthy|7", time.Hour).Err(); err != nil {
+	if err := h.client.SAdd(keys.Models(), testModelName).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.client.ZAdd(keys.CursorWorkers(), &redis.Z{
+	if err := h.client.Set(keys.Cursor(testModelName, worker), "healthy|7", time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.ZAdd(keys.CursorWorkers(testModelName), &redis.Z{
 		Score: float64(time.Now().Add(-time.Hour).Unix()), Member: member,
 	}).Err(); err != nil {
 		t.Fatal(err)
@@ -232,7 +269,7 @@ func TestLoadPrunesExpiredCursorWorkers(t *testing.T) {
 	if len(result.Cursors) != 0 {
 		t.Fatalf("expired cursor restored: %+v", result.Cursors)
 	}
-	if count, err := h.client.ZCard(keys.CursorWorkers()).Result(); err != nil || count != 0 {
+	if count, err := h.client.ZCard(keys.CursorWorkers(testModelName)).Result(); err != nil || count != 0 {
 		t.Fatalf("expired cursor registry count=%d err=%v, want 0", count, err)
 	}
 }
@@ -254,16 +291,16 @@ func TestRoundTripKeepsOtherWorkersAfterRemove(t *testing.T) {
 	}
 
 	restored := kvcache.NewCache()
-	if err := restored.Restore(result.Nodes, result.WorkerHashes); err != nil {
+	if err := restored.Restore(testModelName, testModelResult(result).Nodes, testModelResult(result).WorkerHashes); err != nil {
 		t.Fatal(err)
 	}
 	assertSameCache(t, source, restored)
 
-	if _, exists := result.WorkerHashes[workerA]; exists {
+	if _, exists := testModelResult(result).WorkerHashes[workerA]; exists {
 		t.Fatal("workerA reverse index should be gone")
 	}
-	if len(result.WorkerHashes[workerB]) != 1 {
-		t.Fatalf("workerB hashes=%v, want one", result.WorkerHashes[workerB])
+	if len(testModelResult(result).WorkerHashes[workerB]) != 1 {
+		t.Fatalf("workerB hashes=%v, want one", testModelResult(result).WorkerHashes[workerB])
 	}
 }
 
@@ -281,16 +318,16 @@ func TestRoundTripPreservesDanglingParentForFutureStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := result.Nodes[102]
+	child := testModelResult(result).Nodes[102]
 	if child == nil || child.ParentHash == nil || *child.ParentHash != 101 {
 		t.Fatalf("child parent=%v, want preserved parent 101", child)
 	}
 
 	restored := kvcache.NewCache()
-	if err := restored.Restore(result.Nodes, result.WorkerHashes); err != nil {
+	if err := restored.Restore(testModelName, testModelResult(result).Nodes, testModelResult(result).WorkerHashes); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restored.ApplyBatch(worker, kvevent.KVEventBatch{
+	if _, err := restored.ApplyBatch(testModelName, worker, kvevent.KVEventBatch{
 		Events: []kvevent.KVEvent{stored([]int64{101, 102}, nil, "GPU")},
 	}); err != nil {
 		t.Fatalf("store after recovery rejected preserved parent chain: %v", err)
@@ -304,11 +341,11 @@ func TestLoadOnEmptyRedisYieldsEmptyResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Nodes) != 0 || len(result.WorkerHashes) != 0 || len(result.Cursors) != 0 {
+	if len(testModelResult(result).Nodes) != 0 || len(testModelResult(result).WorkerHashes) != 0 || len(result.Cursors) != 0 {
 		t.Fatalf("result=%+v, want empty", result.Stats)
 	}
 	// 空结果也必须能通过 Restore 的不变量校验。
-	if err := kvcache.NewCache().Restore(result.Nodes, result.WorkerHashes); err != nil {
+	if err := kvcache.NewCache().Restore(testModelName, testModelResult(result).Nodes, testModelResult(result).WorkerHashes); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -353,7 +390,7 @@ func TestLoadHandlesMultiplePipelineBatches(t *testing.T) {
 	}
 
 	restored := kvcache.NewCache()
-	if err := restored.Restore(result.Nodes, result.WorkerHashes); err != nil {
+	if err := restored.Restore(testModelName, testModelResult(result).Nodes, testModelResult(result).WorkerHashes); err != nil {
 		t.Fatal(err)
 	}
 	assertSameCache(t, source, restored)
@@ -371,8 +408,8 @@ func TestLoadRespectsCanceledContext(t *testing.T) {
 // assertSameCache 比较两个 Cache 的正反向索引是否完全一致。
 func assertSameCache(t *testing.T, want, got *kvcache.Cache) {
 	t.Helper()
-	wantNodes, wantWorkers := want.Snapshot()
-	gotNodes, gotWorkers := got.Snapshot()
+	wantNodes, wantWorkers := want.Snapshot(testModelName)
+	gotNodes, gotWorkers := got.Snapshot(testModelName)
 
 	if len(wantNodes) != len(gotNodes) {
 		t.Fatalf("node count=%d, want %d", len(gotNodes), len(wantNodes))

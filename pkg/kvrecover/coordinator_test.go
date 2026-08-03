@@ -65,10 +65,10 @@ func TestCoordinatorPhaseProgression(t *testing.T) {
 		t.Fatal("must not be ready before catch-up")
 	}
 	// 账本与游标都必须回填。
-	if matches := cache.MatchPrefix([]kvcache.PrefixHash{101}).Matches; len(matches) != 1 {
+	if matches := cache.MatchPrefix(testModelName, []kvcache.PrefixHash{101}).Matches; len(matches) != 1 {
 		t.Fatalf("cache was not restored: %+v", matches)
 	}
-	key := cursor.Key{InstanceName: "engine-1", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-1", AttnDPRank: 0}
 	if snapshot := tracker.Snapshot(key); snapshot.State != cursor.StateHealthy || snapshot.LastSequence != 11 {
 		t.Fatalf("cursor=%+v, want healthy|11", snapshot)
 	}
@@ -187,7 +187,7 @@ func TestLoadSnapshotRejectsNonEmptyCache(t *testing.T) {
 	coordinator, cache, _ := newTestCoordinator(t, h, now)
 
 	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
-	if _, err := cache.ApplyBatch(worker, kvevent.KVEventBatch{
+	if _, err := cache.ApplyBatch(testModelName, worker, kvevent.KVEventBatch{
 		Events: []kvevent.KVEvent{stored([]int64{101}, nil, "GPU")},
 	}); err != nil {
 		t.Fatal(err)

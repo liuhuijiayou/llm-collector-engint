@@ -11,6 +11,8 @@ import "time"
 // 删除的 (hash, medium)，因此 ClearRank 不需要 SMEMBERS 整个 worker 集合，
 // 也就不需要 Lua 脚本。
 type StagedDelta struct {
+	// ModelName 是本次变更所属的模型命名空间。
+	ModelName string
 	// Worker 是本次变更归属的 worker/rank。
 	Worker WorkerKey
 	// Puts 是新增或刷新的 placement。
@@ -55,8 +57,8 @@ type PlacementDrop struct {
 }
 
 // newStagedDelta 构造一个归属指定 worker 的空 delta。
-func newStagedDelta(worker WorkerKey) StagedDelta {
-	return StagedDelta{Worker: worker}
+func newStagedDelta(modelName string, worker WorkerKey) StagedDelta {
+	return StagedDelta{ModelName: modelName, Worker: worker}
 }
 
 // addPut 记录一次 placement 上架。

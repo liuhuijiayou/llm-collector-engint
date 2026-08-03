@@ -17,19 +17,63 @@ var (
 
 // Cache 是 Layer D 首版的线程安全内存 PrefixHash 索引。
 type Cache struct {
-	mu sync.RWMutex
+	models sync.Map // map[string]*ModelCache
+	now    func() time.Time
+}
+
+// ModelCache 保存单个模型的正向和反向索引。
+// mutationMu 串行化同模型的 Stage → Flush → Apply → Cursor Commit；mu 只保护
+// 内存索引，任何 Redis I/O 都不能在持有 mu 时执行。
+type ModelCache struct {
+	mutationMu sync.Mutex
+	mu         sync.RWMutex
 
 	nodes        map[PrefixHash]*PrefixNode
 	workerHashes map[WorkerKey]map[PrefixHash]struct{}
-	now          func() time.Time
 }
 
 func NewCache() *Cache {
 	return &Cache{
+		now: time.Now,
+	}
+}
+
+func newModelCache() *ModelCache {
+	return &ModelCache{
 		nodes:        make(map[PrefixHash]*PrefixNode),
 		workerHashes: make(map[WorkerKey]map[PrefixHash]struct{}),
-		now:          time.Now,
 	}
+}
+
+func (c *Cache) findModel(modelName string) (*ModelCache, bool) {
+	value, ok := c.models.Load(modelName)
+	if !ok {
+		return nil, false
+	}
+	return value.(*ModelCache), true
+}
+
+func (c *Cache) getOrCreateModel(modelName string) *ModelCache {
+	created := newModelCache()
+	actual, _ := c.models.LoadOrStore(modelName, created)
+	return actual.(*ModelCache)
+}
+
+// Empty 报告所有模型索引是否都为空，供启动恢复在回填前做最终防线检查。
+func (c *Cache) Empty() bool {
+	empty := true
+	c.models.Range(func(_, value any) bool {
+		model := value.(*ModelCache)
+		model.mu.RLock()
+		modelEmpty := len(model.nodes) == 0 && len(model.workerHashes) == 0
+		model.mu.RUnlock()
+		if !modelEmpty {
+			empty = false
+			return false
+		}
+		return true
+	})
+	return empty
 }
 
 // ApplyBatch 原子应用一个可信、有序的 KVEventBatch。
@@ -37,11 +81,17 @@ func NewCache() *Cache {
 //
 // 返回的 StagedDelta 描述本次的净变更，供 Layer E 持久化到 Redis。它在写锁内
 // 构造完毕，因此调用方可以在锁外安全使用。
-func (c *Cache) ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Cache) ApplyBatch(modelName string, worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error) {
+	if err := validateModelName(modelName); err != nil {
+		return StagedDelta{}, err
+	}
+	model := c.getOrCreateModel(modelName)
+	model.mutationMu.Lock()
+	defer model.mutationMu.Unlock()
+	model.mu.Lock()
+	defer model.mu.Unlock()
 
-	if err := c.validateBatchLocked(batch); err != nil {
+	if err := model.validateBatchLocked(batch); err != nil {
 		return StagedDelta{}, err
 	}
 	touched := make(map[PrefixHash]struct{})
@@ -51,7 +101,7 @@ func (c *Cache) ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) (Staged
 			hash := PrefixHash(rawHash)
 			touched[hash] = struct{}{}
 			if _, copied := before[hash]; !copied {
-				if node := c.nodes[hash]; node != nil {
+				if node := model.nodes[hash]; node != nil {
 					before[hash] = cloneNode(node)
 				}
 			}
@@ -60,40 +110,78 @@ func (c *Cache) ApplyBatch(worker WorkerKey, batch kvevent.KVEventBatch) (Staged
 
 	// applyDelta 仅供底层操作记录中间变化；对外返回值会在整个 batch
 	// 按 EventIndex 执行完后，由 before/after 差分统一构造。
-	applyDelta := newStagedDelta(worker)
+	applyDelta := newStagedDelta(modelName, worker)
 	updatedAt := c.now()
 	for _, event := range batch.Events {
 		switch event.Kind {
 		case kvevent.KindBlockStored:
-			c.applyStoreLocked(worker, event, updatedAt, &applyDelta)
+			model.applyStoreLocked(worker, event, updatedAt, &applyDelta)
 		case kvevent.KindBlockRemoved:
-			c.applyRemoveLocked(worker, event.Hashes, &applyDelta)
+			model.applyRemoveLocked(worker, event.Hashes, &applyDelta)
 		default:
 			return StagedDelta{}, fmt.Errorf("%w: unsupported event kind %q", ErrInvalidEvent, event.Kind)
 		}
 	}
-	return buildNetDelta(worker, before, c.nodes, touched), nil
+	return buildNetDelta(modelName, worker, before, model.nodes, touched), nil
 }
 
 // ClearRank 幂等删除当前 worker/rank 的全部 medium placement。
 //
 // 返回的 delta 带 Cleared=true，并在 Drops 中精确列出被删除的 (hash, medium)。
 // Layer E 因此不需要回查 Redis 反向索引即可生成删除命令。
-func (c *Cache) ClearRank(worker WorkerKey) (StagedDelta, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	delta := newStagedDelta(worker)
-	delta.Cleared = true
-	for hash := range c.workerHashes[worker] {
-		c.removeWorkerPlacementsLocked(worker, hash, &delta)
+func (c *Cache) ClearRank(modelName string, worker WorkerKey) (StagedDelta, error) {
+	if err := validateModelName(modelName); err != nil {
+		return StagedDelta{}, err
 	}
-	delete(c.workerHashes, worker)
-	return delta, nil
+	model, ok := c.findModel(modelName)
+	if !ok {
+		delta := newStagedDelta(modelName, worker)
+		delta.Cleared = true
+		return delta, nil
+	}
+	model.mutationMu.Lock()
+	defer model.mutationMu.Unlock()
+	return c.clearRank(modelName, worker, model), nil
+}
+
+// clearRank 在调用方持有 model.mutationMu 时发布清理结果。
+func (c *Cache) clearRank(modelName string, worker WorkerKey, model *ModelCache) StagedDelta {
+	model.mu.Lock()
+	defer model.mu.Unlock()
+
+	delta := newStagedDelta(modelName, worker)
+	delta.Cleared = true
+	for hash := range model.workerHashes[worker] {
+		model.removeWorkerPlacementsLocked(worker, hash, &delta)
+	}
+	delete(model.workerHashes, worker)
+	return delta
+}
+
+// publishClear 在调用方持有 model.mutationMu 时只发布内存清理，不重复构造已经
+// 由 StageClearRank 生成的 delta，从而缩短写锁临界区。
+func (c *Cache) publishClear(worker WorkerKey, model *ModelCache) {
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	for hash := range model.workerHashes[worker] {
+		node := model.nodes[hash]
+		if node == nil {
+			continue
+		}
+		for key := range node.Placements {
+			if key.Worker == worker {
+				delete(node.Placements, key)
+			}
+		}
+		if len(node.Placements) == 0 {
+			delete(model.nodes, hash)
+		}
+	}
+	delete(model.workerHashes, worker)
 }
 
 // validateBatchLocked 对整个 KVEventBatch 做"预检"，只读校验、不修改任何索引。
-func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
+func (c *ModelCache) validateBatchLocked(batch kvevent.KVEventBatch) error {
 	// proposedParents 用于跟踪本 batch 内每个 PrefixHash 声明的 parent，
 	// 以校验同一 batch 内重复出现的 PrefixHash 是否 parent 一致。
 	// key: 当前 block 的 hash；value: 该 block 声明的 parent（可能为 nil，表示根节点）。
@@ -177,7 +265,7 @@ func (c *Cache) validateBatchLocked(batch kvevent.KVEventBatch) error {
 	return nil
 }
 
-func (c *Cache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, updatedAt time.Time, delta *StagedDelta) {
+func (c *ModelCache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, updatedAt time.Time, delta *StagedDelta) {
 	parent := prefixHashFromInt64(event.Parent)
 	if c.workerHashes[worker] == nil {
 		c.workerHashes[worker] = make(map[PrefixHash]struct{})
@@ -205,7 +293,7 @@ func (c *Cache) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, update
 	}
 }
 
-func (c *Cache) applyRemoveLocked(worker WorkerKey, rawHashes []int64, delta *StagedDelta) {
+func (c *ModelCache) applyRemoveLocked(worker WorkerKey, rawHashes []int64, delta *StagedDelta) {
 	for _, rawHash := range rawHashes {
 		c.removeWorkerPlacementsLocked(worker, PrefixHash(rawHash), delta)
 	}
@@ -216,7 +304,7 @@ func (c *Cache) applyRemoveLocked(worker WorkerKey, rawHashes []int64, delta *St
 
 // removeWorkerPlacementsLocked 删除 worker 在 hash 上的全部 medium placement，
 // 并把被删除的 medium 记录到 delta，供 Layer E 生成精确的 HDEL 命令。
-func (c *Cache) removeWorkerPlacementsLocked(worker WorkerKey, hash PrefixHash, delta *StagedDelta) {
+func (c *ModelCache) removeWorkerPlacementsLocked(worker WorkerKey, hash PrefixHash, delta *StagedDelta) {
 	node := c.nodes[hash]
 	if node == nil {
 		// 反向索引残留但节点已不存在：清理索引即可，无需生成 Redis 删除命令，
