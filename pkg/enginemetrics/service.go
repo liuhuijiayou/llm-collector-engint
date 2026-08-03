@@ -179,7 +179,7 @@ func (svc *Service) Current(model string, maxAge time.Duration) []Snapshot {
 	for _, instance := range instances {
 		snapshot, ok := svc.current[discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}]
 		if !ok || snapshot.Instance.ModelName != instance.ModelName || snapshot.ObservedMs < cutoff {
-			continue
+			snapshot = Snapshot{}
 		}
 		snapshot.Instance = instance
 		result = append(result, snapshot)

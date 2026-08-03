@@ -3,6 +3,7 @@ package grpc
 
 import (
 	"context"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -52,22 +53,9 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 	snapshots := s.metrics.Current(model, maxAge)
 	response := &pb.GetCurrentEngineMetricsResponse{Instances: make([]*pb.EngineMetricsInstance, 0, len(snapshots))}
 	for _, snapshot := range snapshots {
-		instance := snapshot.Instance
 		item := &pb.EngineMetricsInstance{
-			Model:      instance.ModelName,
-			Cluster:    instance.ClusterName,
-			Pod:        instance.PodName,
-			PodUid:     instance.PodUID,
-			Address:    instance.Address,
-			Labels:     instance.Labels,
-			Dc:         instance.DC,
-			ObservedMs: snapshot.ObservedMs,
-			Status:     snapshot.Status,
-			Metrics:    metricFamilies(snapshot.Metrics),
-		}
-		if instance.DPRank != nil {
-			value := int32(*instance.DPRank)
-			item.DpRank = &value
+			Address: snapshot.Instance.Address,
+			Load1:   metricMean(snapshot.Metrics["sglang:load1"]),
 		}
 		response.Instances = append(response.Instances, item)
 	}
@@ -75,31 +63,31 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 }
 
 func engineMetricsMaxAge(requestedMs int64) (time.Duration, error) {
-	if requestedMs < 0 {
-		return 0, status.Error(codes.InvalidArgument, "max_age_ms must not be negative")
+	if requestedMs <= 0 {
+		return 0, status.Error(codes.InvalidArgument, "max_age_ms must be positive")
 	}
 	const maxDurationMilliseconds = int64(^uint64(0)>>1) / int64(time.Millisecond)
 	if requestedMs > maxDurationMilliseconds {
 		return 0, status.Error(codes.InvalidArgument, "max_age_ms is too large")
 	}
-	if requestedMs == 0 {
-		return 15 * time.Second, nil
-	}
 	return time.Duration(requestedMs) * time.Millisecond, nil
 }
 
-func metricFamilies(families map[string]events.MetricFamily) map[string]*pb.MetricFamily {
-	result := make(map[string]*pb.MetricFamily, len(families))
-	for name, family := range families {
-		converted := &pb.MetricFamily{Type: family.Type, Samples: make([]*pb.MetricSample, 0, len(family.Samples))}
-		for _, sample := range family.Samples {
-			converted.Samples = append(converted.Samples, &pb.MetricSample{
-				Value: sample.Value, Labels: sample.Labels, Timestamp: sample.Timestamp,
-			})
+func metricMean(family events.MetricFamily) *float64 {
+	var sum float64
+	count := 0
+	for _, sample := range family.Samples {
+		if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+			return nil
 		}
-		result[name] = converted
+		sum += sample.Value
+		count++
 	}
-	return result
+	if count == 0 {
+		return nil
+	}
+	mean := sum / float64(count)
+	return &mean
 }
 
 func (s *Server) UnaryInterceptor(ctx context.Context, req interface{}, info *grpcgo.UnaryServerInfo, handler grpcgo.UnaryHandler) (interface{}, error) {

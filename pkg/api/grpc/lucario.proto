@@ -11,7 +11,7 @@ service LucarioService {
 
 message GetCurrentEngineMetricsRequest {
   string model = 1;
-  int64 max_age_ms = 2;
+  int64 max_age_ms = 2; // 必须大于 0；实例的指标上次更新时刻距今大于 max_age_ms 认为指标失效，response 中对应指标为空
 }
 
 message GetCurrentEngineMetricsResponse {
@@ -19,26 +19,6 @@ message GetCurrentEngineMetricsResponse {
 }
 
 message EngineMetricsInstance {
-  string model = 1;
-  string cluster = 2;
-  string pod = 3;
-  string address = 4;
-  map<string, string> labels = 5;
-  string dc = 6;
-  optional int32 dp_rank = 7;
-  int64 observed_ms = 8;
-  string status = 9;
-  map<string, MetricFamily> metrics = 10;
-  string pod_uid = 11;
-}
-
-message MetricFamily {
-  string type = 1;
-  repeated MetricSample samples = 2;
-}
-
-message MetricSample {
-  double value = 1;
-  map<string, string> labels = 2;
-  optional int64 timestamp = 3;
+  string address = 1;
+  optional double load1 = 2;
 }

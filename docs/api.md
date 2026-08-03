@@ -7,12 +7,13 @@
 ```text
 request:  model, max_age_ms
 response: instances[
-  model, cluster, pod, pod_uid, address, labels, dc, dp_rank?,
-  observed_ms, status, metrics
+  address, load1?
 ]
 ```
 
-`model` 必填。`max_age_ms=0` 默认 15 秒，不能为负数。该参数只过滤当前 Leader 的本机内存快照，与 Redis 历史 retention 无关。
+`model` 必填，`max_age_ms` 必须大于 0。Discovery 中属于该模型的 Pod 始终返回；指标不存在或上次更新时间距今超过 `max_age_ms` 时，`load1` 不设置。该参数与 Redis 历史 retention 无关。
+
+`load1` 是该 Pod 的 `sglang:load1` 全部样本的算术平均值；没有样本或任一样本为 NaN/Inf 时不设置。
 
 ## HTTP 历史指标
 

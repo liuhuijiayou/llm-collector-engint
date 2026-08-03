@@ -50,7 +50,7 @@ func TestCurrentKeepsNewestObservation(t *testing.T) {
 	if len(current) != 1 || current[0].Status != "ok" || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {
 		t.Fatalf("Current() = %+v", current)
 	}
-	if got := svc.Current("model-a", 500*time.Millisecond); len(got) != 0 {
+	if got := svc.Current("model-a", 500*time.Millisecond); len(got) != 1 || got[0].Metrics != nil {
 		t.Fatalf("stale Current() = %+v", got)
 	}
 }
