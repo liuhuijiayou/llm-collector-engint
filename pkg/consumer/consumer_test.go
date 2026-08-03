@@ -14,13 +14,14 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-func mustEncode(t *testing.T, msg events.KafkaKVEventMessage) []byte {
+func mustEncodeKV(t *testing.T, msg events.KafkaKVEventMessage) []byte {
 	t.Helper()
-	value, err := msgpack.Marshal(msg)
-	if err != nil {
-		t.Fatalf("encode transport envelope: %v", err)
-	}
-	return value
+	return mustEncodeValue(t, map[string]any{"type": events.TypeKV, "event": msg})
+}
+
+func mustEncodeMetrics(t *testing.T, msg events.KafkaKVEventMessage) []byte {
+	t.Helper()
+	return mustEncodeValue(t, map[string]any{"type": events.TypeEngineMetrics, "event": msg})
 }
 
 func mustEncodeValue(t *testing.T, value any) []byte {
@@ -127,9 +128,10 @@ func TestConsumerTracksProgressPerPartition(t *testing.T) {
 func TestDispatchDropsInvalidEvents(t *testing.T) {
 	c := &Consumer{stop: make(chan struct{})}
 	for name, value := range map[string][]byte{
-		"malformed msgpack":     {0xc1},
-		"missing instance_name": mustEncode(t, events.KafkaKVEventMessage{Payload: []byte("batch")}),
-		"empty payload":         mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1"}),
+		"malformed msgpack": {0xc1},
+		"flat kv message": mustEncodeValue(t, events.KafkaKVEventMessage{
+			InstanceName: "engine-1", Payload: []byte("batch"),
+		}),
 		"typed kv missing instance_name": mustEncodeValue(t, map[string]any{
 			"type": events.TypeKV, "event": events.KafkaKVEventMessage{Payload: []byte("batch")},
 		}),
@@ -161,8 +163,8 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 			return events.Result{Disposition: events.Ack}
 		},
 	}
-	kv := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeKV), Payload: []byte("batch")}))
-	metrics := c.prepare(mustEncode(t, events.KafkaKVEventMessage{ClusterName: "cluster-a", PodUID: "uid-a", Topic: []byte(events.TypeMetrics), Payload: []byte("batch")}))
+	kv := c.prepare(mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte(events.TypeKV), Payload: []byte("batch")}))
+	metrics := c.prepare(mustEncodeMetrics(t, events.KafkaKVEventMessage{ClusterName: "cluster-a", PodUID: "uid-a", Payload: []byte("batch")}))
 	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeMetrics {
 		t.Fatalf("routes = %q, %q", kv.typeName, metrics.typeName)
 	}
@@ -178,7 +180,7 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
 	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} }}
-	p := c.prepare(mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}))
+	p := c.prepare(mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}))
 	if p.dropErr != nil || p.typeName != events.TypeKV {
 		t.Fatalf("prepare = %q, %v", p.typeName, p.dropErr)
 	}
@@ -227,7 +229,7 @@ func TestDispatchRetriesThenAcks(t *testing.T) {
 			}
 			return events.Result{Disposition: events.Ack}
 		}}
-	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
 	if err := c.Dispatch(value); err != nil {
 		t.Fatalf("Dispatch after retries = %v", err)
 	}
@@ -243,7 +245,7 @@ func TestDispatchDoesNotMarkAfterLeaseLostDuringHandler(t *testing.T) {
 			leader = false
 			return events.Result{Disposition: events.Ack}
 		}}
-	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
 	shouldMark, err := c.dispatch(value)
 	if !errors.Is(err, kvcache.ErrLeaderLeaseLost) {
 		t.Fatalf("dispatch error=%v, want ErrLeaderLeaseLost", err)
@@ -264,7 +266,7 @@ func TestDispatchRetriesUntilShutdownWithoutMarking(t *testing.T) {
 			}
 			return events.Result{Disposition: events.Retry, Err: errors.New("permanent")}
 		}}
-	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
 	shouldMark, err := c.dispatch(value)
 	if err == nil {
 		t.Fatal("dispatch did not report shutdown")
@@ -283,7 +285,7 @@ func TestDispatchAbortsRetryOnShutdown(t *testing.T) {
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
 			return events.Result{Disposition: events.Retry, Err: errors.New("transient")}
 		}}
-	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
 	result := make(chan error, 1)
 	go func() { result <- c.Dispatch(value) }()
 	close(stop)
@@ -302,7 +304,7 @@ func TestDispatchRejectsInvalidDisposition(t *testing.T) {
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
 			return events.Result{Disposition: events.Disposition(99)}
 		}}
-	value := mustEncode(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
 	if err := c.Dispatch(value); err == nil {
 		t.Fatal("Dispatch accepted invalid disposition")
 	}

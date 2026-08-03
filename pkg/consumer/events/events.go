@@ -4,9 +4,9 @@
 //
 // 消息分层：
 //
-//	Layer A（传输层，本包）：collector 当前写入带 type/event 的 typed envelope；
-//	  历史消息可能是扁平 KafkaKVEventMessage。本包兼容两种格式，提取生产实例、
-//	  序号和不透明 Payload，并把 typed engine_metrics 事件路由到占位 Metrics handler。
+//	Layer A（传输层，本包）：collector 写入带 type/event 的 typed envelope；
+//	  本包校验外层结构、提取生产实例、序号和不透明 Payload，并按 type 路由
+//	  KV 与 engine_metrics 事件。
 //	领域层（pkg/kvevent）：从 KafkaKVEventMessage.Payload 再解一层 msgpack，得到
 //	  SGLang 原生的 KVEventBatch = [ts, events, attn_dp_rank]。
 package events
@@ -61,8 +61,8 @@ type KafkaKVEventMessage struct {
 	// Payload —— 原始 KV 事件载荷（不透明），SGLang 原生 MsgPack 编码的 KVEventBatch。
 	Payload []byte `msgpack:"payload"`
 
-	// route 只由 DecodeMessage 填充，不进入 wire format。typed envelope 的 type
-	// 优先于内层 ZMQ Topic；旧扁平消息继续通过 Topic 推断路由。
+	// route 只由 DecodeMessage 填充，不进入 wire format。路由严格来自 typed
+	// envelope 的 type，不使用内层 ZMQ Topic 推断。
 	route string
 }
 
@@ -104,22 +104,14 @@ func (e MetricsEvent) Validate() error {
 	return nil
 }
 
-// DecodeMessage 从 Kafka record value 解码 Layer A 传输信封。它优先识别
-// collector 当前的 {type,event} typed envelope，并兼容历史扁平 KV 消息。
+// DecodeMessage 从 Kafka record value 解码 collector 的 {type,event} typed
+// envelope。缺少任一外层字段均作为不可重试协议错误，不再兼容历史扁平消息。
 func DecodeMessage(value []byte) (KafkaKVEventMessage, error) {
 	var envelope typedEnvelope
 	if err := msgpack.Unmarshal(value, &envelope); err != nil {
 		return KafkaKVEventMessage{}, fmt.Errorf("decode transport envelope: %w", err)
 	}
-	if envelope.Type != "" || len(envelope.Event) > 0 {
-		return decodeTypedEnvelope(envelope)
-	}
-
-	var msg KafkaKVEventMessage
-	if err := msgpack.Unmarshal(value, &msg); err != nil {
-		return KafkaKVEventMessage{}, fmt.Errorf("decode legacy transport message: %w", err)
-	}
-	return msg, nil
+	return decodeTypedEnvelope(envelope)
 }
 
 func decodeTypedEnvelope(envelope typedEnvelope) (KafkaKVEventMessage, error) {
@@ -194,17 +186,8 @@ func (m KafkaKVEventMessage) Validate() error {
 	return nil
 }
 
-// RouteOf 判别内部处理路由。collector typed envelope 的 type 优先；旧扁平
-// 消息没有外层类型，继续依据 ZMQ Topic 推断。空 Topic、"kv" 与未知 Topic
-// 都视为 KV；"metrics" 路由到占位 Metrics handler。
+// RouteOf 返回 DecodeMessage 根据 typed envelope type 设置的内部处理路由。
+// ZMQ Topic 是透传领域字段，不参与 Kafka 消息分派。
 func RouteOf(m KafkaKVEventMessage) string {
-	if m.route != "" {
-		return m.route
-	}
-	switch string(m.Topic) {
-	case TypeMetrics:
-		return TypeMetrics
-	default:
-		return TypeKV
-	}
+	return m.route
 }

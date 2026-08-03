@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Lucario Layer A / Layer B 消息解码说明</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --surface: #fff;
+      --surface-soft: #f8fafc;
+      --text: #172033;
+      --muted: #5e6a7d;
+      --line: #dbe3ee;
+      --brand: #3858d6;
+      --brand-soft: #edf1ff;
+      --cyan: #087f8c;
+      --cyan-soft: #e9f8fa;
+      --green: #16825d;
+      --green-soft: #e9f8f1;
+      --amber: #9a6500;
+      --amber-soft: #fff6df;
+      --red: #b23b3b;
+      --red-soft: #fff0f0;
+      --shadow: 0 12px 32px rgba(25, 42, 76, .08);
+      --radius: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.72 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    a { color: var(--brand); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      padding: .14em .38em;
+      border-radius: 5px;
+      background: var(--brand-soft);
+      color: #2944aa;
+      font: .92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    pre {
+      overflow-x: auto;
+      margin: 16px 0;
+      padding: 18px 20px;
+      border: 1px solid #ccd7f4;
+      border-radius: 12px;
+      background: #172033;
+      color: #e8edff;
+      line-height: 1.6;
+    }
+    pre code { padding: 0; background: transparent; color: inherit; font-size: 13px; }
+    .page {
+      display: grid;
+      grid-template-columns: 250px minmax(0, 960px);
+      gap: 28px;
+      width: min(1260px, calc(100% - 40px));
+      margin: 28px auto 64px;
+      align-items: start;
+    }
+    .toc {
+      position: sticky;
+      top: 24px;
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .toc strong { display: block; margin-bottom: 10px; font-size: 14px; }
+    .toc a {
+      display: block;
+      padding: 5px 8px;
+      border-radius: 7px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .toc a:hover { background: var(--brand-soft); color: var(--brand); text-decoration: none; }
+    .toc .back { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--brand); }
+    main { min-width: 0; }
+    .hero, section {
+      margin-bottom: 22px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: 42px 44px;
+      background: linear-gradient(135deg, #253c9f 0%, #4568e8 58%, #4e9bb5 100%);
+      color: #fff;
+    }
+    .hero::after {
+      position: absolute;
+      right: -60px;
+      bottom: -105px;
+      width: 300px;
+      height: 300px;
+      border: 48px solid rgba(255,255,255,.09);
+      border-radius: 50%;
+      content: "";
+    }
+    .eyebrow { margin: 0 0 7px; color: rgba(255,255,255,.72); font-size: 12px; font-weight: 700; letter-spacing: .12em; }
+    .hero h1 { position: relative; z-index: 1; margin: 0 0 10px; font-size: clamp(28px, 4vw, 42px); line-height: 1.2; }
+    .hero p { position: relative; z-index: 1; max-width: 730px; margin: 0; color: rgba(255,255,255,.86); font-size: 16px; }
+    .hero .meta { margin-top: 22px; font-size: 13px; }
+    section { padding: 30px 34px; scroll-margin-top: 20px; }
+    h2 { margin: 0 0 18px; font-size: 23px; line-height: 1.35; }
+    h3 { margin: 28px 0 10px; font-size: 17px; }
+    p { margin: 10px 0; }
+    ul, ol { padding-left: 22px; }
+    li + li { margin-top: 6px; }
+    .lead { color: var(--muted); font-size: 16px; }
+    .callout { margin: 18px 0; padding: 15px 17px; border-left: 4px solid var(--brand); border-radius: 8px; background: var(--brand-soft); }
+    .callout.success { border-left-color: var(--green); background: var(--green-soft); }
+    .callout.warning { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.danger { border-left-color: var(--red); background: var(--red-soft); }
+    .layer-grid, .card-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin: 18px 0;
+    }
+    .layer-card, .card { padding: 17px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+    .layer-card.a { border-top: 4px solid var(--brand); }
+    .layer-card.b { border-top: 4px solid var(--cyan); }
+    .layer-card strong, .card strong { display: block; margin-bottom: 5px; }
+    .badge { display: inline-block; margin-right: 7px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; vertical-align: 1px; }
+    .badge.a { background: var(--brand-soft); color: var(--brand); }
+    .badge.b { background: var(--cyan-soft); color: var(--cyan); }
+    .flow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: stretch;
+      margin: 20px 0;
+    }
+    .flow-step {
+      flex: 1 1 125px;
+      min-width: 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-soft);
+      text-align: center;
+    }
+    .flow-step.a { background: var(--brand-soft); border-color: #b8c5f4; }
+    .flow-step.b { background: var(--cyan-soft); border-color: #aedee3; }
+    .flow-step span { display: block; color: var(--muted); font-size: 12px; }
+    .flow-arrow { align-self: center; color: var(--brand); font-weight: 700; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: var(--surface-soft); color: var(--muted); font-weight: 700; }
+    tr:last-child td { border-bottom: 0; }
+    .contract {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 16px;
+      align-items: center;
+      margin-top: 18px;
+      padding: 20px;
+      border: 1px dashed #aab9f4;
+      border-radius: 13px;
+      background: var(--surface-soft);
+    }
+    .contract-side { padding: 14px; border-radius: 10px; background: #fff; }
+    .contract-arrow { color: var(--brand); font-size: 28px; font-weight: 700; }
+    footer { padding: 10px 4px; color: var(--muted); text-align: center; font-size: 12px; }
+
+    @media (max-width: 900px) {
+      .page { grid-template-columns: 1fr; width: min(100% - 24px, 960px); margin-top: 12px; }
+      .toc { position: static; }
+      .toc nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .toc .back { grid-column: 1 / -1; }
+    }
+    @media (max-width: 620px) {
+      .hero { padding: 30px 24px; }
+      section { padding: 24px 20px; }
+      .layer-grid, .card-grid, .toc nav, .contract { grid-template-columns: 1fr; }
+      .contract-arrow { transform: rotate(90deg); text-align: center; }
+      .flow-arrow { display: none; }
+    }
+    @media print {
+      body { background: #fff; }
+      .page { display: block; width: 100%; margin: 0; }
+      .toc { display: none; }
+      .hero, section { break-inside: avoid; box-shadow: none; }
+      .hero { background: #3858d6 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <aside class="toc" aria-label="文档目录">
+      <strong>Layer A / B</strong>
+      <nav>
+        <a href="#overview">1. 分层概览</a>
+        <a href="#layer-a">2. Layer A</a>
+        <a href="#identity">3. 身份归一化</a>
+        <a href="#layer-b">4. Layer B</a>
+        <a href="#boundary">5. 层间契约</a>
+        <a href="#failure">6. 失败处理</a>
+        <a href="#change-guide">7. 变更判断</a>
+        <a class="back" href="architecture.html">← 返回总体架构</a>
+      </nav>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <div class="eyebrow">KAFKA INGRESS · DOMAIN DECODE</div>
+        <h1>Layer A / Layer B<br>消息解码说明</h1>
+        <p>说明 Kafka 传输信封如何被识别、规范化和路由，以及其中的 SGLang KVEventBatch 如何被二次解码为 Lucario 领域事件。</p>
+        <div class="meta">基于当前代码 · 更新日期：2026-08-03</div>
+      </header>
+
+      <section id="overview">
+        <h2>1. 分层概览</h2>
+        <p class="lead">一条 KV 消息包含两层独立的 MsgPack。Layer A 解外层 Kafka 信封，Layer B 只解其中不透明的 <code>payload</code>。</p>
+        <div class="flow" aria-label="Layer A 和 Layer B 消息处理流程">
+          <div class="flow-step"><strong>Kafka value</strong><span>MsgPack map</span></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step a"><strong>Layer A</strong><span>信封 / 身份 / 路由</span></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Payload</strong><span>不透明 bytes</span></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step b"><strong>Layer B</strong><span>KVEventBatch</span></div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step"><strong>Layer C</strong><span>Sequence Cursor</span></div>
+        </div>
+        <div class="layer-grid">
+          <div class="layer-card a"><strong><span class="badge a">Layer A</span><code>pkg/consumer/events</code></strong>理解 Kafka 传输格式，但不理解 BlockStored、hash、parent 等 KV 领域语义。</div>
+          <div class="layer-card b"><strong><span class="badge b">Layer B</span><code>pkg/kvevent</code></strong>理解 SGLang KV Cache 领域格式，但不关心 Kafka topic、typed envelope 或生产者身份格式。</div>
+        </div>
+        <div class="callout success"><strong>关键边界：</strong>Kafka 信封字段变化应优先由 Layer A 吸收；只有 <code>event.payload</code> 内的 <code>KVEventBatch</code> 格式变化才需要修改 Layer B。</div>
+      </section>
+
+      <section id="layer-a">
+        <h2>2. Layer A：Kafka 传输与路由</h2>
+        <p>Layer A 入口是 <code>events.DecodeMessage(value)</code>。它严格要求 Kafka value 是包含完整 <code>type/event</code> 的 typed envelope；缺少任一外层字段都会返回协议错误。</p>
+
+        <h3>当前 typed envelope</h3>
+        <pre><code>{
+  "type": "kv" | "engine_metrics",
+  "event": &lt;MsgPack object&gt;
+}</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>顶层 type</th><th>Layer A 行为</th><th>内部路由</th></tr></thead>
+            <tbody>
+              <tr><td><code>kv</code></td><td>解码 KV 信封、规范化实例身份、保留 payload bytes。</td><td><code>kv</code> → KV handler</td></tr>
+              <tr><td><code>engine_metrics</code></td><td>读取 cluster/pod 头部，保留完整 event MsgPack 供指标服务解析。</td><td><code>metrics</code> → Metrics handler</td></tr>
+              <tr><td>未知值</td><td>返回不可重试协议错误。</td><td>Drop</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>兼容格式</h3>
+        <div class="card-grid">
+          <div class="card"><strong>新 typed KV</strong><code>type/event</code> 外层；event 使用 <code>cluster_name</code>、<code>pod_uid</code>、<code>topic</code>、<code>sequence</code>、<code>payload</code>。</div>
+          <div class="card"><strong>历史 typed KV</strong><code>type/event</code> 外层；event 使用原有 <code>instance_name</code>，Layer A 保留该值。</div>
+          <div class="card"><strong>typed Metrics</strong>通过顶层 <code>type</code> 强制路由，不受内层 ZMQ topic 影响。</div>
+        </div>
+        <div class="callout warning"><strong>严格协议：</strong>Layer A 不再回退解码历史扁平格式。无 <code>type/event</code> 的消息、残缺 typed envelope 和未知 type 都会被明确 Drop。</div>
+      </section>
+
+      <section id="identity">
+        <h2>3. Layer A 身份归一化</h2>
+        <p>新 Kafka 协议不再为 KV 提供 <code>instance_name</code>。为了保持 Layer B–F 的接口不变，Layer A 将 <code>(cluster_name, pod_uid)</code> 转换为内部 <code>InstanceName</code>。</p>
+        <pre><code>InstanceName = "v2."
+             + base64url_no_padding(cluster_name)
+             + "."
+             + base64url_no_padding(pod_uid)
+
+示例：
+cluster_name = "cluster-a"
+pod_uid      = "uid-a"
+InstanceName = "v2.Y2x1c3Rlci1h.dWlkLWE"</code></pre>
+        <ul>
+          <li>编码是确定性的：相同 cluster 和 Pod UID 始终得到相同身份。</li>
+          <li>两段独立编码并用固定分隔符连接，不会发生普通字符串拼接碰撞。</li>
+          <li>Raw URL-safe Base64 不包含 Redis Sink 用作字段分隔符的 <code>|</code>。</li>
+          <li>同时存在新旧身份字段时，以 <code>cluster_name + pod_uid</code> 为准。</li>
+          <li>新身份字段必须成对出现；缺少任一字段均视为协议错误。</li>
+        </ul>
+        <div class="callout"><strong>归一化结果：</strong>进入 KV handler 前，所有可接受的 KV 消息都具备非空 <code>InstanceName</code>、<code>Payload</code> 和明确的 KV 路由，因此后续层不需要理解 Kafka 协议差异。</div>
+      </section>
+
+      <section id="layer-b">
+        <h2>4. Layer B：KVEventBatch 领域解码</h2>
+        <p>Layer B 的入口是 <code>kvevent.DecodeBatch(msg.Payload)</code>。它把 SGLang 原生 MsgPack 数组完整解码为 <code>KVEventBatch</code>，不读取 Kafka 外层字段。</p>
+        <pre><code>KVEventBatch = [ts, events, attn_dp_rank]
+
+ts           float64
+events       array&lt;tagged event&gt;
+attn_dp_rank int</code></pre>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>事件</th><th>原生 MsgPack 数组</th><th>领域含义</th></tr></thead>
+            <tbody>
+              <tr><td><code>BlockStored</code></td><td><code>[tag, hashes, parent, token_ids, block_size, lora_id, medium]</code></td><td>登记一个或多个 block，并保留父链、token 与介质信息。</td></tr>
+              <tr><td><code>BlockRemoved</code></td><td><code>[tag, block_hashes, medium]</code></td><td>移除指定介质上的 block placement。</td></tr>
+              <tr><td><code>AllBlocksCleared</code></td><td><code>[tag]</code></td><td>清空当前实例与 DP rank 的全部 block。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>解码策略</h3>
+        <ul>
+          <li>外层必须正好包含 3 个元素。</li>
+          <li>每个事件必须是非空 tagged array，首元素决定具体事件类型。</li>
+          <li>每种事件的字段数量必须精确匹配协议。</li>
+          <li><code>parent</code> 和 <code>lora_id</code> 支持 MsgPack nil。</li>
+          <li>采用“全有或全无”策略：任一事件失败会使整个 batch 解码失败。</li>
+          <li>未知事件 tag 不会被忽略，避免在协议升级后静默产生不完整索引。</li>
+        </ul>
+      </section>
+
+      <section id="boundary">
+        <h2>5. Layer A → Layer B 层间契约</h2>
+        <div class="contract">
+          <div class="contract-side"><strong>Layer A 保证</strong><br>非空规范化 <code>InstanceName</code><br><code>Sequence</code><br>非空、不透明 <code>Payload</code><br>明确的内部路由</div>
+          <div class="contract-arrow">→</div>
+          <div class="contract-side"><strong>Layer B 产出</strong><br><code>Ts</code><br><code>[]KVEvent</code><br><code>AttnDpRank</code><br>或明确的领域解码错误</div>
+        </div>
+        <p>KV handler 将两层结果组合成后续游标键：</p>
+        <pre><code>CursorKey = (LayerA.InstanceName, LayerB.AttnDpRank)
+Sequence  = LayerA.Sequence</code></pre>
+        <div class="callout success"><strong>解耦收益：</strong>collector 从 <code>instance_name</code> 切换为 <code>cluster_name/pod_uid</code> 时只修改 Layer A；因为嵌套 payload 未改变，Layer B 以及后续 Cursor、Cache、Redis 结构均无需调整。</div>
+      </section>
+
+      <section id="failure">
+        <h2>6. 校验与失败处理</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>失败位置</th><th>典型原因</th><th>处理结论</th></tr></thead>
+            <tbody>
+              <tr><td>Layer A 外层解码</td><td>损坏 MsgPack、缺少 type/event、未知 type。</td><td>不可重试 Drop，可推进 Kafka offset。</td></tr>
+              <tr><td>Layer A 身份校验</td><td>cluster/pod 只出现一个、KV 无 InstanceName、Metrics 无 cluster/pod。</td><td>不可重试 Drop，可推进 Kafka offset。</td></tr>
+              <tr><td>Layer A payload 校验</td><td>payload 为空。</td><td>不可重试 Drop，可推进 Kafka offset。</td></tr>
+              <tr><td>Layer B batch 解码</td><td>数组长度错误、字段类型错误、未知 tag。</td><td>KV handler 返回 Drop，可推进 Kafka offset。</td></tr>
+              <tr><td>后续业务处理</td><td>Redis 临时失败或失租。</td><td>Retry，不推进 Kafka offset。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout danger"><strong>失败安全：</strong>协议或数据结构错误不会无限阻塞 partition；临时基础设施错误不会被误提交。最终是否 Mark offset 仍由 Consumer 结合 handler disposition 与 leader lease 决定。</div>
+      </section>
+
+      <section id="change-guide">
+        <h2>7. 协议变更判断指南</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>变更示例</th><th>应修改层</th><th>原因</th></tr></thead>
+            <tbody>
+              <tr><td>Kafka event 新增或重命名身份字段</td><td>Layer A</td><td>属于传输信封与身份归一化。</td></tr>
+              <tr><td>增加新的顶层 <code>type</code></td><td>Layer A</td><td>属于传输路由。</td></tr>
+              <tr><td>Kafka 从 MsgPack 改为其他编码</td><td>Layer A</td><td>外层 record value 编码改变。</td></tr>
+              <tr><td><code>KVEventBatch</code> 增加第 4 个元素</td><td>Layer B</td><td>领域 payload schema 改变。</td></tr>
+              <tr><td>新增 SGLang KV 事件 tag</td><td>Layer B，并评估 Layer D</td><td>需要新增领域模型及其业务处理。</td></tr>
+              <tr><td>Sequence 连续性或 gap 语义变化</td><td>Layer C</td><td>属于流可信度与游标状态机。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>相关协议详情参见 <a href="llm-engine-collector-kafka-event.html">llm-engine-collector Kafka 消息协议</a>。</p>
+      </section>
+
+      <footer>Lucario Docs · Layer A / Layer B Message Decode</footer>
+    </main>
+  </div>
+</body>
+</html>

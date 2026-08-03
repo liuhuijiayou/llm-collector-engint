@@ -19,19 +19,14 @@ func TestMessageValidate(t *testing.T) {
 	}
 }
 
-func TestDecodeMessageRoundTrip(t *testing.T) {
-	want := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv"), Sequence: 42, Payload: []byte("raw-batch")}
-	encoded, err := msgpack.Marshal(want)
+func TestDecodeMessageRejectsFlatKV(t *testing.T) {
+	flat := KafkaKVEventMessage{InstanceName: "engine-1", Topic: []byte("kv"), Sequence: 42, Payload: []byte("raw-batch")}
+	encoded, err := msgpack.Marshal(flat)
 	if err != nil {
-		t.Fatalf("encode transport envelope: %v", err)
+		t.Fatal(err)
 	}
-	got, err := DecodeMessage(encoded)
-	if err != nil {
-		t.Fatalf("decode transport envelope: %v", err)
-	}
-	if got.InstanceName != want.InstanceName || got.Sequence != want.Sequence ||
-		string(got.Topic) != string(want.Topic) || string(got.Payload) != string(want.Payload) {
-		t.Fatalf("round trip mismatch: got %+v want %+v", got, want)
+	if _, err := DecodeMessage(encoded); err == nil {
+		t.Fatal("flat KV message accepted")
 	}
 	if _, err := DecodeMessage([]byte("\xc1")); err == nil {
 		t.Fatal("invalid msgpack accepted")
@@ -186,21 +181,5 @@ func TestTypedEnvelopeTypeOverridesZMQTopic(t *testing.T) {
 	}
 	if got := RouteOf(msg); got != TypeKV {
 		t.Fatalf("typed envelope route = %q, want %q", got, TypeKV)
-	}
-}
-
-func TestRouteOf(t *testing.T) {
-	for _, tc := range []struct {
-		topic string
-		want  string
-	}{
-		{topic: "", want: TypeKV},
-		{topic: TypeKV, want: TypeKV},
-		{topic: TypeMetrics, want: TypeMetrics},
-		{topic: "unexpected", want: TypeKV},
-	} {
-		if got := RouteOf(KafkaKVEventMessage{Topic: []byte(tc.topic)}); got != tc.want {
-			t.Fatalf("RouteOf(%q) = %q, want %q", tc.topic, got, tc.want)
-		}
 	}
 }
