@@ -51,6 +51,16 @@ type PrefixMatchResult struct {
 // ErrParentConflict 表示同一个 PrefixHash 被声明为不同父节点。
 var ErrParentConflict = errors.New("prefix hash parent conflict")
 
+// ErrInvalidModelName 表示调用方没有提供可用的模型名称。
+var ErrInvalidModelName = errors.New("invalid model name")
+
+func validateModelName(modelName string) error {
+	if modelName == "" {
+		return ErrInvalidModelName
+	}
+	return nil
+}
+
 // ParentConflictError 携带冲突节点及父节点，属于不可重试的数据错误。
 type ParentConflictError struct {
 	Hash           PrefixHash

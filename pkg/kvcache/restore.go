@@ -9,37 +9,41 @@ import "fmt"
 //
 // 传入数据必须已通过 Layer F 的一致性校验：本方法只做不变量的最终防线检查，
 // 不负责自愈。校验失败返回错误，由调用方决定是 crash 还是降级。
-func (c *Cache) Restore(nodes map[PrefixHash]*PrefixNode, workerHashes map[WorkerKey]map[PrefixHash]struct{}) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Cache) Restore(modelName string, nodes map[PrefixHash]*PrefixNode, workerHashes map[WorkerKey]map[PrefixHash]struct{}) error {
+	if err := validateModelName(modelName); err != nil {
+		return err
+	}
+	model := c.getOrCreateModel(modelName)
+	model.mu.Lock()
+	defer model.mu.Unlock()
 
-	if len(c.nodes) != 0 || len(c.workerHashes) != 0 {
+	if len(model.nodes) != 0 || len(model.workerHashes) != 0 {
 		return fmt.Errorf("kvcache: Restore requires an empty cache")
 	}
 	if err := validateSnapshot(nodes, workerHashes); err != nil {
 		return err
 	}
 
-	c.nodes = make(map[PrefixHash]*PrefixNode, len(nodes))
+	model.nodes = make(map[PrefixHash]*PrefixNode, len(nodes))
 	for hash, node := range nodes {
 		placements := make(map[PlacementKey]Placement, len(node.Placements))
 		for key, placement := range node.Placements {
 			placements[key] = placement
 		}
-		c.nodes[hash] = &PrefixNode{
+		model.nodes[hash] = &PrefixNode{
 			Hash:       hash,
 			ParentHash: clonePrefixHash(node.ParentHash),
 			Placements: placements,
 		}
 	}
 
-	c.workerHashes = make(map[WorkerKey]map[PrefixHash]struct{}, len(workerHashes))
+	model.workerHashes = make(map[WorkerKey]map[PrefixHash]struct{}, len(workerHashes))
 	for worker, hashes := range workerHashes {
 		copied := make(map[PrefixHash]struct{}, len(hashes))
 		for hash := range hashes {
 			copied[hash] = struct{}{}
 		}
-		c.workerHashes[worker] = copied
+		model.workerHashes[worker] = copied
 	}
 	return nil
 }
@@ -90,12 +94,16 @@ func nodeHasWorker(node *PrefixNode, worker WorkerKey) bool {
 }
 
 // Snapshot 返回内存索引的深拷贝，供 Layer F 的往返测试与运维诊断使用。
-func (c *Cache) Snapshot() (map[PrefixHash]*PrefixNode, map[WorkerKey]map[PrefixHash]struct{}) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+func (c *Cache) Snapshot(modelName string) (map[PrefixHash]*PrefixNode, map[WorkerKey]map[PrefixHash]struct{}) {
+	model, ok := c.findModel(modelName)
+	if !ok {
+		return map[PrefixHash]*PrefixNode{}, map[WorkerKey]map[PrefixHash]struct{}{}
+	}
+	model.mu.RLock()
+	defer model.mu.RUnlock()
 
-	nodes := make(map[PrefixHash]*PrefixNode, len(c.nodes))
-	for hash, node := range c.nodes {
+	nodes := make(map[PrefixHash]*PrefixNode, len(model.nodes))
+	for hash, node := range model.nodes {
 		placements := make(map[PlacementKey]Placement, len(node.Placements))
 		for key, placement := range node.Placements {
 			placements[key] = placement
@@ -107,8 +115,8 @@ func (c *Cache) Snapshot() (map[PrefixHash]*PrefixNode, map[WorkerKey]map[Prefix
 		}
 	}
 
-	workerHashes := make(map[WorkerKey]map[PrefixHash]struct{}, len(c.workerHashes))
-	for worker, hashes := range c.workerHashes {
+	workerHashes := make(map[WorkerKey]map[PrefixHash]struct{}, len(model.workerHashes))
+	for worker, hashes := range model.workerHashes {
 		copied := make(map[PrefixHash]struct{}, len(hashes))
 		for hash := range hashes {
 			copied[hash] = struct{}{}

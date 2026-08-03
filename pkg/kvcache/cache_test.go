@@ -16,17 +16,17 @@ func TestCacheStoreBuildsChainAndIsIdempotent(t *testing.T) {
 	parent := int64(100)
 	batch := batchOf(storedKVEvent([]int64{101, 102, 103}, &parent, "GPU"))
 
-	if _, err := cache.ApplyBatch(worker, batch); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batch); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.ApplyBatch(worker, batch); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batch); err != nil {
 		t.Fatalf("idempotent store failed: %v", err)
 	}
 
 	assertNode(t, cache, 101, prefixPtr(100), 1)
 	assertNode(t, cache, 102, prefixPtr(101), 1)
 	assertNode(t, cache, 103, prefixPtr(102), 1)
-	if got := len(cache.workerHashes[worker]); got != 3 {
+	if got := len(testModelState(cache).workerHashes[worker]); got != 3 {
 		t.Fatalf("worker hash count=%d, want 3", got)
 	}
 }
@@ -44,12 +44,12 @@ func TestCacheStoreSupportsMultipleWorkersAndMedia(t *testing.T) {
 		{workerA, "CPU"},
 		{workerB, "GPU"},
 	} {
-		if _, err := cache.ApplyBatch(tc.worker, batchOf(storedKVEvent([]int64{101}, nil, tc.medium))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, tc.worker, batchOf(storedKVEvent([]int64{101}, nil, tc.medium))); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if got := len(cache.nodes[101].Placements); got != 3 {
+	if got := len(testModelState(cache).nodes[101].Placements); got != 3 {
 		t.Fatalf("placement count=%d, want 3", got)
 	}
 }
@@ -59,22 +59,22 @@ func TestCacheRemoveDeletesAllWorkerMediaOnly(t *testing.T) {
 	workerA := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	workerB := WorkerKey{InstanceName: "engine-b", AttnDPRank: 0}
 	for _, medium := range []string{"GPU", "CPU"} {
-		if _, err := cache.ApplyBatch(workerA, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, workerA, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := cache.ApplyBatch(workerB, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, workerB, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, workerA, batchOf(removedKVEvent(101))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.ApplyBatch(workerA, batchOf(removedKVEvent(101))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, workerA, batchOf(removedKVEvent(101))); err != nil {
 		t.Fatalf("idempotent remove failed: %v", err)
 	}
 
-	node := cache.nodes[101]
+	node := testModelState(cache).nodes[101]
 	if node == nil || len(node.Placements) != 1 {
 		t.Fatalf("node after remove=%+v, want only worker-b placement", node)
 	}
@@ -83,7 +83,7 @@ func TestCacheRemoveDeletesAllWorkerMediaOnly(t *testing.T) {
 			t.Fatalf("remaining placement worker=%+v, want %+v", key.Worker, workerB)
 		}
 	}
-	if _, exists := cache.workerHashes[workerA]; exists {
+	if _, exists := testModelState(cache).workerHashes[workerA]; exists {
 		t.Fatal("worker-a reverse index still exists")
 	}
 }
@@ -93,28 +93,28 @@ func TestCacheClearRankDoesNotAffectOtherRanks(t *testing.T) {
 	rank0 := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	rank1 := WorkerKey{InstanceName: "engine-a", AttnDPRank: 1}
 	for _, worker := range []WorkerKey{rank0, rank1} {
-		if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if _, err := cache.ClearRank(rank0); err != nil {
+	if _, err := cache.ClearRank(testModelName, rank0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.ClearRank(rank0); err != nil {
+	if _, err := cache.ClearRank(testModelName, rank0); err != nil {
 		t.Fatalf("idempotent clear failed: %v", err)
 	}
-	if _, exists := cache.workerHashes[rank0]; exists {
+	if _, exists := testModelState(cache).workerHashes[rank0]; exists {
 		t.Fatal("rank0 reverse index still exists")
 	}
-	for hash, node := range cache.nodes {
+	for hash, node := range testModelState(cache).nodes {
 		for key := range node.Placements {
 			if key.Worker == rank0 {
 				t.Fatalf("hash %d still contains rank0", hash)
 			}
 		}
 	}
-	if got := len(cache.workerHashes[rank1]); got != 2 {
+	if got := len(testModelState(cache).workerHashes[rank1]); got != 2 {
 		t.Fatalf("rank1 hash count=%d, want 2", got)
 	}
 }
@@ -123,19 +123,19 @@ func TestCacheParentConflictRejectsWholeBatch(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	parent100 := int64(100)
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
 	parent999 := int64(999)
-	_, err := cache.ApplyBatch(worker, batchOf(
+	_, err := cache.ApplyBatch(testModelName, worker, batchOf(
 		storedKVEvent([]int64{200}, nil, "GPU"),
 		storedKVEvent([]int64{101}, &parent999, "GPU"),
 	))
 	if !errors.Is(err, ErrParentConflict) {
 		t.Fatalf("error=%v, want ErrParentConflict", err)
 	}
-	if cache.nodes[200] != nil {
+	if testModelState(cache).nodes[200] != nil {
 		t.Fatal("batch was partially applied before parent conflict")
 	}
 	assertNode(t, cache, 101, prefixPtr(100), 1)
@@ -162,7 +162,7 @@ func removedKVEvent(hashes ...int64) kvevent.KVEvent {
 
 func assertNode(t *testing.T, cache *Cache, hash PrefixHash, parent *PrefixHash, placements int) {
 	t.Helper()
-	node := cache.nodes[hash]
+	node := testModelState(cache).nodes[hash]
 	if node == nil {
 		t.Fatalf("node %d missing", hash)
 	}

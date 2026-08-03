@@ -180,12 +180,12 @@ func TestKeyspaceLayout(t *testing.T) {
 	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
 
 	for _, tc := range []struct{ got, want string }{
-		{keys.node(101), "lucario-dev-kv:node:101"},
-		{keys.node(-1), "lucario-dev-kv:node:-1"},
-		{keys.worker(worker), "lucario-dev-kv:worker:engine-1:0"},
-		{keys.workers(), "lucario-dev-kv:workers"},
-		{keys.cursorWorkers(), "lucario-dev-kv:cursor-workers"},
-		{keys.cursor(worker), "lucario-dev-kv:cursor:engine-1:0"},
+		{keys.node(testModelName, 101), "lucario-dev-kv:model:bW9kZWwtYQ:node:101"},
+		{keys.node(testModelName, -1), "lucario-dev-kv:model:bW9kZWwtYQ:node:-1"},
+		{keys.worker(testModelName, worker), "lucario-dev-kv:model:bW9kZWwtYQ:worker:engine-1:0"},
+		{keys.workers(testModelName), "lucario-dev-kv:model:bW9kZWwtYQ:workers"},
+		{keys.cursorWorkers(testModelName), "lucario-dev-kv:model:bW9kZWwtYQ:cursor-workers"},
+		{keys.cursor(testModelName, worker), "lucario-dev-kv:model:bW9kZWwtYQ:cursor:engine-1:0"},
 		{keys.leaderEpoch(), "lucario-dev-kv:leader:epoch"},
 	} {
 		if tc.got != tc.want {
@@ -194,10 +194,23 @@ func TestKeyspaceLayout(t *testing.T) {
 	}
 }
 
+func TestModelNameCodecRoundTrip(t *testing.T) {
+	for _, modelName := range []string{"model-a", "org/model:v2", "中文模型"} {
+		encoded := encodeModelName(modelName)
+		decoded, err := decodeModelName(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded != modelName {
+			t.Fatalf("decoded=%q, want %q", decoded, modelName)
+		}
+	}
+}
+
 func TestParseNodeHashRoundTrip(t *testing.T) {
 	keys := newKeyspace("p-")
 	for _, hash := range []kvcache.PrefixHash{0, 101, -42} {
-		got, err := parseNodeHash("p-", keys.node(hash))
+		got, err := parseNodeHash("p-", testModelName, keys.node(testModelName, hash))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +221,7 @@ func TestParseNodeHashRoundTrip(t *testing.T) {
 }
 
 func TestParseNodeHashRejectsForeignKey(t *testing.T) {
-	if _, err := parseNodeHash("p-", "p-kv:worker:engine-1:0"); err == nil {
+	if _, err := parseNodeHash("p-", testModelName, "p-kv:worker:engine-1:0"); err == nil {
 		t.Fatal("expected rejection of non-node key")
 	}
 }

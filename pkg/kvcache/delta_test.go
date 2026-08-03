@@ -12,7 +12,7 @@ func TestApplyBatchDeltaRecordsPutsWithResolvedParent(t *testing.T) {
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	parent := int64(100)
 
-	delta, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, &parent, "GPU")))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101, 102}, &parent, "GPU")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestApplyBatchDeltaKeepsRootParentNil(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 
-	delta, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU")))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestApplyBatchDeltaDistinguishesZeroParentFromRoot(t *testing.T) {
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	zero := int64(0)
 
-	rootDelta, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{0}, nil, "GPU")))
+	rootDelta, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{0}, nil, "GPU")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestApplyBatchDeltaDistinguishesZeroParentFromRoot(t *testing.T) {
 		t.Fatal("hash 0 as root must keep nil parent")
 	}
 
-	childDelta, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &zero, "GPU")))
+	childDelta, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, &zero, "GPU")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,15 +77,15 @@ func TestApplyBatchDeltaRecordsDropsWithAllMedia(t *testing.T) {
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	other := WorkerKey{InstanceName: "engine-b", AttnDPRank: 0}
 	for _, medium := range []string{"GPU", "CPU"} {
-		if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, medium))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := cache.ApplyBatch(other, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, other, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	delta, err := cache.ApplyBatch(worker, batchOf(removedKVEvent(101)))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(removedKVEvent(101)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,11 +111,11 @@ func TestApplyBatchDeltaRecordsDropsWithAllMedia(t *testing.T) {
 func TestApplyBatchDeltaMarksNodeRemovedOnLastPlacement(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	delta, err := cache.ApplyBatch(worker, batchOf(removedKVEvent(101)))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(removedKVEvent(101)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestApplyBatchDeltaSkipsMissingRemoveTarget(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 
-	delta, err := cache.ApplyBatch(worker, batchOf(removedKVEvent(999)))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(removedKVEvent(999)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,14 +141,14 @@ func TestApplyBatchDeltaSkipsMissingRemoveTarget(t *testing.T) {
 func TestClearRankDeltaListsEveryRemovedPlacement(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101, 102}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "CPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "CPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	delta, err := cache.ClearRank(worker)
+	delta, err := cache.ClearRank(testModelName, worker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestClearRankDeltaListsEveryRemovedPlacement(t *testing.T) {
 
 func TestClearRankDeltaOnUnknownWorkerIsEmpty(t *testing.T) {
 	cache := NewCache()
-	delta, err := cache.ClearRank(WorkerKey{InstanceName: "ghost", AttnDPRank: 3})
+	delta, err := cache.ClearRank(testModelName, WorkerKey{InstanceName: "ghost", AttnDPRank: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,12 +193,12 @@ func TestApplyBatchFailureReturnsZeroDelta(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	parent100 := int64(100)
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, &parent100, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
 	parent999 := int64(999)
-	delta, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, &parent999, "GPU")))
+	delta, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, &parent999, "GPU")))
 	if err == nil {
 		t.Fatal("expected parent conflict")
 	}
@@ -212,12 +212,12 @@ func TestStageBatchNetDeltaPreservesRemoveThenStore(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	cache.now = func() time.Time { return time.Unix(100, 0) }
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
 	cache.now = func() time.Time { return time.Unix(200, 0) }
-	delta, err := cache.StageBatch(worker, batchOf(
+	delta, err := cache.StageBatch(testModelName, worker, batchOf(
 		removedKVEvent(101),
 		storedKVEvent([]int64{101}, nil, "GPU"),
 	))
@@ -231,7 +231,7 @@ func TestStageBatchNetDeltaPreservesRemoveThenStore(t *testing.T) {
 		t.Fatalf("puts=%+v, want one final put", delta.Puts)
 	}
 	assertPut(t, delta.Puts[0], 101, nil, "GPU", time.Unix(200, 0))
-	if cache.nodes[101].Placements[PlacementKey{Worker: worker, Medium: "GPU"}].UpdatedAt.Unix() != 100 {
+	if testModelState(cache).nodes[101].Placements[PlacementKey{Worker: worker, Medium: "GPU"}].UpdatedAt.Unix() != 100 {
 		t.Fatal("StageBatch modified the committed cache")
 	}
 }
@@ -239,11 +239,11 @@ func TestStageBatchNetDeltaPreservesRemoveThenStore(t *testing.T) {
 func TestStageBatchNetDeltaPreservesStoreThenRemove(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	delta, err := cache.StageBatch(worker, batchOf(
+	delta, err := cache.StageBatch(testModelName, worker, batchOf(
 		storedKVEvent([]int64{101}, nil, "CPU"),
 		removedKVEvent(101),
 	))
@@ -259,7 +259,7 @@ func TestStageBatchNetDeltaPreservesStoreThenRemove(t *testing.T) {
 	if got := delta.Drops[0].Media; len(got) != 1 || got[0] != "GPU" {
 		t.Fatalf("dropped media=%v, want only pre-existing GPU", got)
 	}
-	if cache.nodes[101] == nil {
+	if testModelState(cache).nodes[101] == nil {
 		t.Fatal("StageBatch modified the committed cache")
 	}
 }
@@ -267,11 +267,11 @@ func TestStageBatchNetDeltaPreservesStoreThenRemove(t *testing.T) {
 func TestStageBatchNetDeltaReplacesWorkerMedia(t *testing.T) {
 	cache := NewCache()
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+	if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 		t.Fatal(err)
 	}
 
-	delta, err := cache.StageBatch(worker, batchOf(
+	delta, err := cache.StageBatch(testModelName, worker, batchOf(
 		removedKVEvent(101),
 		storedKVEvent([]int64{101}, nil, "CPU"),
 	))
@@ -291,11 +291,11 @@ func TestApplyBatchReturnsNetDeltaForMixedEventOrder(t *testing.T) {
 		cache := NewCache()
 		worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 		cache.now = func() time.Time { return time.Unix(100, 0) }
-		if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 			t.Fatal(err)
 		}
 		cache.now = func() time.Time { return time.Unix(200, 0) }
-		delta, err := cache.ApplyBatch(worker, batchOf(
+		delta, err := cache.ApplyBatch(testModelName, worker, batchOf(
 			removedKVEvent(101),
 			storedKVEvent([]int64{101}, nil, "GPU"),
 		))
@@ -310,10 +310,10 @@ func TestApplyBatchReturnsNetDeltaForMixedEventOrder(t *testing.T) {
 	t.Run("store then remove", func(t *testing.T) {
 		cache := NewCache()
 		worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-		if _, err := cache.ApplyBatch(worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
+		if _, err := cache.ApplyBatch(testModelName, worker, batchOf(storedKVEvent([]int64{101}, nil, "GPU"))); err != nil {
 			t.Fatal(err)
 		}
-		delta, err := cache.ApplyBatch(worker, batchOf(
+		delta, err := cache.ApplyBatch(testModelName, worker, batchOf(
 			storedKVEvent([]int64{101}, nil, "CPU"),
 			removedKVEvent(101),
 		))

@@ -11,7 +11,7 @@ import (
 
 func TestHandleSequenceCursorLifecycle(t *testing.T) {
 	svc := New(nil)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 
 	// A new stream must start from an isolated AllBlocksCleared clear barrier.
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
@@ -43,14 +43,14 @@ func TestHandleSequenceCursorLifecycle(t *testing.T) {
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 1, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 	assertCursor(t, svc, key, cursor.StateHealthy, 1)
-	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
+	if matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches; len(matches) != 0 {
 		t.Fatalf("clear barrier left cache placements: %+v", matches)
 	}
 }
 
 func TestHandleParentConflictMarksStreamStale(t *testing.T) {
 	svc := New(nil)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
@@ -78,13 +78,13 @@ func TestHandleMaintainsIndependentRankCursors(t *testing.T) {
 		[]interface{}{storedEvent(103, int64Ptr(102))})), events.Ack)
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 21, 1,
 		[]interface{}{storedEvent(201, nil)})), events.Ack)
-	assertCursor(t, svc, cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}, cursor.StateStale, 10)
-	assertCursor(t, svc, cursor.Key{InstanceName: "engine-a", AttnDPRank: 1}, cursor.StateHealthy, 21)
+	assertCursor(t, svc, cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}, cursor.StateStale, 10)
+	assertCursor(t, svc, cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 1}, cursor.StateHealthy, 21)
 }
 
 func TestHandleRejectsMixedClearBarrierAndMarksStale(t *testing.T) {
 	svc := New(nil)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, handle(svc, testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}})), events.Ack)
 
@@ -110,7 +110,7 @@ func testMessage(t *testing.T, instance string, sequence uint64, rank int, batch
 	if err != nil {
 		t.Fatal(err)
 	}
-	return events.KafkaKVEventMessage{InstanceName: instance, Sequence: sequence, Payload: payload}
+	return events.KafkaKVEventMessage{ModelName: testModelName, InstanceName: instance, Sequence: sequence, Payload: payload}
 }
 
 func storedEvent(hash int64, parent *int64) []interface{} {
@@ -129,7 +129,7 @@ func int64Ptr(value int64) *int64 { return &value }
 
 func assertServiceMatch(t *testing.T, svc *Service, worker WorkerKey, blocks int) {
 	t.Helper()
-	matches := svc.MatchPrefix([]PrefixHash{101}).Matches
+	matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches
 	if len(matches) != 1 || matches[0].Worker != worker || matches[0].MatchedBlocks != blocks {
 		t.Fatalf("matches=%+v, want worker=%+v blocks=%d", matches, worker, blocks)
 	}

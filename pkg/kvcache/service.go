@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
@@ -19,9 +18,6 @@ type Service struct {
 	discovery *discovery.Discovery
 	cursors   *cursor.Tracker
 	cache     *Cache
-	// mutationMu 串行化 Stage → Redis Flush → Cache/Cursor Commit。
-	// 不持有 Cache 锁等待 Redis，因此在线查询仍可读取上一份已提交状态。
-	mutationMu sync.Mutex
 	// sink 将内存变更同步落到 Redis。nil 表示未启用 Layer E，此时行为
 	// 与引入 Layer E 之前完全一致。
 	sink Sink
@@ -47,9 +43,10 @@ func (svc *Service) Cursors() *cursor.Tracker { return svc.cursors }
 // handleContext 聚合一条消息在 Layer B→C→D 处理链路中的共享数据，
 // 避免各阶段重复传递原始消息、领域批次和 Cursor Key。
 type handleContext struct {
-	message events.KafkaKVEventMessage
-	batch   kvevent.KVEventBatch
-	key     cursor.Key
+	message   events.KafkaKVEventMessage
+	batch     kvevent.KVEventBatch
+	key       cursor.Key
+	modelName string
 	// isLeader 门控 Layer E 的 Redis 写入。
 	//
 	// Consumer 只在持有 lease 的 leader 上运行；处理期间一旦失租，本标记会让
@@ -63,13 +60,14 @@ type handleContext struct {
 // isLeader 表示本 Pod 当前是否持有 leader lease。正常情况下只有 leader 会调用
 // Handle；参数仍在每次处理时检查，以覆盖消息执行过程中失租的竞态窗口。
 func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
-	ctx, err := decodeHandleContext(msg, isLeader)
+	ctx, err := svc.decodeHandleContext(msg, isLeader)
 	if err != nil {
 		return handleDecodeError(msg, err)
 	}
 
-	svc.mutationMu.Lock()
-	defer svc.mutationMu.Unlock()
+	model := svc.cache.getOrCreateModel(ctx.modelName)
+	model.mutationMu.Lock()
+	defer model.mutationMu.Unlock()
 	clearBarrier, err := classifyClearBarrier(ctx.batch)
 	if err != nil {
 		return svc.handleInvalidClearBarrier(ctx, err)
@@ -81,16 +79,27 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 
 // decodeHandleContext 解码 Layer A 中的不透明 Payload，并根据实例名和
 // attn_dp_rank 构造独立的 Sequence Cursor Key。
-func decodeHandleContext(msg events.KafkaKVEventMessage, isLeader bool) (handleContext, error) {
+func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader bool) (handleContext, error) {
 	batch, err := kvevent.DecodeBatch(msg.Payload)
 	if err != nil {
 		return handleContext{}, err
 	}
+	modelName := msg.ModelName
+	if modelName == "" && svc.discovery != nil {
+		if instance, ok := svc.discovery.GetInstance(msg.ClusterName, msg.PodUID); ok {
+			modelName = instance.ModelName
+		}
+	}
+	if err := validateModelName(modelName); err != nil {
+		return handleContext{}, err
+	}
 	return handleContext{
-		message:  msg,
-		batch:    batch,
-		isLeader: isLeader,
+		message:   msg,
+		batch:     batch,
+		modelName: modelName,
+		isLeader:  isLeader,
 		key: cursor.Key{
+			ModelName:    modelName,
 			InstanceName: msg.InstanceName,
 			AttnDPRank:   batch.AttnDpRank,
 		},
@@ -204,18 +213,17 @@ func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Eval
 //   - commit 成功、flush 失败：重投时判 DecisionDuplicate 直接 Ack，
 //     那批 delta 将永久不进 Redis。
 func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	delta, err := svc.stageBatch(ctx.key, ctx.batch)
+	prepared, err := svc.cache.prepareBatch(ctx.modelName, workerKeyFromCursor(ctx.key), ctx.batch)
 	if err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
+	delta := prepared.delta
 	delta.SeqHi = evaluation.Sequence
 	delta.CursorState = cursor.StateHealthy.String()
 	if err := svc.flush(ctx, delta); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
-	if _, err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
-		return svc.handleApplyError(ctx, err)
-	}
+	svc.cache.publishBatch(ctx.modelName, workerKeyFromCursor(ctx.key), prepared)
 	if err := svc.cursors.CommitApply(evaluation); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
@@ -225,10 +233,11 @@ func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation)
 // handleSynthetic 应用 sequence=0 的合成事件，但不推进任何 Cursor。
 // 它依旧修改了内存，因此同样必须持久化。
 func (svc *Service) handleSynthetic(ctx handleContext) events.Result {
-	delta, err := svc.stageBatch(ctx.key, ctx.batch)
+	prepared, err := svc.cache.prepareBatch(ctx.modelName, workerKeyFromCursor(ctx.key), ctx.batch)
 	if err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
+	delta := prepared.delta
 	// 合成事件不参与连续序列，不能把 0 写成持久化的 SeqHi，否则恢复后会把它
 	// 当成可信基线。此处沿用当前已提交的游标快照。
 	snapshot := svc.cursors.Snapshot(ctx.key)
@@ -237,9 +246,7 @@ func (svc *Service) handleSynthetic(ctx handleContext) events.Result {
 	if err := svc.flush(ctx, delta); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
-	if _, err := svc.applyBatch(ctx.key, ctx.batch); err != nil {
-		return svc.handleApplyError(ctx, err)
-	}
+	svc.cache.publishBatch(ctx.modelName, workerKeyFromCursor(ctx.key), prepared)
 	return events.Result{Disposition: events.Ack}
 }
 
@@ -281,24 +288,16 @@ func (svc *Service) handleApplyError(ctx handleContext, err error) events.Result
 	return events.Result{Disposition: events.Retry, Err: err}
 }
 
-// applyBatch 是 Layer D 的同步写入边界。返回的 delta 必须经 Layer E 持久化成功，
-// 调用方才可提交 Cursor。
-func (svc *Service) applyBatch(key cursor.Key, batch kvevent.KVEventBatch) (StagedDelta, error) {
-	return svc.cache.ApplyBatch(workerKeyFromCursor(key), batch)
-}
-
-func (svc *Service) stageBatch(key cursor.Key, batch kvevent.KVEventBatch) (StagedDelta, error) {
-	return svc.cache.StageBatch(workerKeyFromCursor(key), batch)
-}
-
 // clearRank 清理当前实例/rank 的全部 medium placement。清理并持久化成功后调用方才可
 // CommitClearBarrier，将该流恢复为 Healthy。
 func (svc *Service) clearRank(key cursor.Key) (StagedDelta, error) {
-	return svc.cache.ClearRank(workerKeyFromCursor(key))
+	model := svc.cache.getOrCreateModel(key.ModelName)
+	svc.cache.publishClear(workerKeyFromCursor(key), model)
+	return StagedDelta{}, nil
 }
 
 func (svc *Service) stageClearRank(key cursor.Key) (StagedDelta, error) {
-	return svc.cache.StageClearRank(workerKeyFromCursor(key))
+	return svc.cache.StageClearRank(key.ModelName, workerKeyFromCursor(key))
 }
 
 func workerKeyFromCursor(key cursor.Key) WorkerKey {
@@ -306,6 +305,6 @@ func workerKeyFromCursor(key cursor.Key) WorkerKey {
 }
 
 // MatchPrefix 查询每个 worker/rank 对请求累计 PrefixHash 序列的最长连续命中。
-func (svc *Service) MatchPrefix(hashes []PrefixHash) PrefixMatchResult {
-	return svc.cache.MatchPrefix(hashes)
+func (svc *Service) MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult {
+	return svc.cache.MatchPrefix(modelName, hashes)
 }

@@ -2,7 +2,9 @@ package kvcache
 
 import (
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
@@ -12,6 +14,73 @@ import (
 type recordingSink struct {
 	deltas []StagedDelta
 	err    error
+}
+
+type blockingModelSink struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingModelSink) Flush(delta StagedDelta) error {
+	if delta.ModelName == "model-a" && len(delta.Puts) > 0 {
+		s.once.Do(func() { close(s.started) })
+		<-s.release
+	}
+	return nil
+}
+
+func TestModelTransactionIsolationDuringSlowFlush(t *testing.T) {
+	svc := New(nil)
+	sink := &blockingModelSink{started: make(chan struct{}), release: make(chan struct{})}
+	svc.SetSink(sink)
+
+	message := func(modelName, instance string, sequence uint64, payload []interface{}) events.KafkaKVEventMessage {
+		msg := testMessage(t, instance, sequence, 0, payload)
+		msg.ModelName = modelName
+		return msg
+	}
+	assertDisposition(t, svc.Handle(message("model-a", "engine-a", 10,
+		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
+	assertDisposition(t, svc.Handle(message("model-b", "engine-b", 10,
+		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
+
+	modelADone := make(chan events.Result, 1)
+	go func() {
+		modelADone <- svc.Handle(message("model-a", "engine-a", 11,
+			[]interface{}{storedEvent(101, nil)}), true)
+	}()
+	select {
+	case <-sink.started:
+	case <-time.After(time.Second):
+		t.Fatal("model-a flush did not block")
+	}
+
+	queryDone := make(chan PrefixMatchResult, 1)
+	go func() { queryDone <- svc.MatchPrefix("model-a", []PrefixHash{101}) }()
+	select {
+	case result := <-queryDone:
+		if len(result.Matches) != 0 {
+			t.Fatalf("query observed uncommitted model-a state: %+v", result.Matches)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("model-a query blocked on Redis flush")
+	}
+
+	resultB := svc.Handle(message("model-b", "engine-b", 11,
+		[]interface{}{storedEvent(201, nil)}), true)
+	assertDisposition(t, resultB, events.Ack)
+	if matches := svc.MatchPrefix("model-b", []PrefixHash{201}).Matches; len(matches) != 1 {
+		t.Fatalf("model-b write was blocked or lost: %+v", matches)
+	}
+
+	close(sink.release)
+	select {
+	case result := <-modelADone:
+		assertDisposition(t, result, events.Ack)
+	case <-time.After(time.Second):
+		t.Fatal("model-a write did not resume")
+	}
 }
 
 func (s *recordingSink) Flush(delta StagedDelta) error {
@@ -41,10 +110,10 @@ func TestLeaseLossRetriesWithoutAdvancingCursor(t *testing.T) {
 	if len(sink.deltas) != 1 {
 		t.Fatalf("sink writes = %d, want only the initial clear", len(sink.deltas))
 	}
-	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
+	if matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches; len(matches) != 0 {
 		t.Fatalf("lease-lost event leaked into memory: %+v", matches)
 	}
-	assertCursor(t, svc, cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}, cursor.StateHealthy, 10)
+	assertCursor(t, svc, cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}, cursor.StateHealthy, 10)
 }
 
 func TestLeaderPersistsEveryMutatingPath(t *testing.T) {
@@ -83,7 +152,7 @@ func TestFlushFailureRetriesWithoutAdvancingCursor(t *testing.T) {
 	svc := New(nil)
 	sink := &recordingSink{}
 	svc.SetSink(sink)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 
 	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
@@ -94,7 +163,7 @@ func TestFlushFailureRetriesWithoutAdvancingCursor(t *testing.T) {
 		t.Fatalf("result=%+v, want Retry", result)
 	}
 	assertCursor(t, svc, key, cursor.StateHealthy, 10)
-	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
+	if matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches; len(matches) != 0 {
 		t.Fatalf("failed Store leaked into memory: %+v", matches)
 	}
 
@@ -110,7 +179,7 @@ func TestClearBarrierFlushFailureKeepsCursorUncommitted(t *testing.T) {
 	svc := New(nil)
 	sink := &recordingSink{}
 	svc.SetSink(sink)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
@@ -129,7 +198,7 @@ func TestClearBarrierFlushFailureKeepsCursorUncommitted(t *testing.T) {
 	sink.err = nil
 	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 1, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
-	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
+	if matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches; len(matches) != 0 {
 		t.Fatalf("successful Clear left stale memory: %+v", matches)
 	}
 	assertCursor(t, svc, key, cursor.StateHealthy, 1)
@@ -139,7 +208,7 @@ func TestRemoveFlushFailureKeepsDataForExactRetry(t *testing.T) {
 	svc := New(nil)
 	sink := &recordingSink{}
 	svc.SetSink(sink)
-	key := cursor.Key{InstanceName: "engine-a", AttnDPRank: 0}
+	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-a", AttnDPRank: 0}
 	worker := WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
 	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 10, 0,
 		[]interface{}{[]interface{}{"AllBlocksCleared"}}), true), events.Ack)
@@ -156,7 +225,7 @@ func TestRemoveFlushFailureKeepsDataForExactRetry(t *testing.T) {
 	sink.err = nil
 	assertDisposition(t, svc.Handle(testMessage(t, "engine-a", 12, 0,
 		[]interface{}{removedEvent(101)}), true), events.Ack)
-	if matches := svc.MatchPrefix([]PrefixHash{101}).Matches; len(matches) != 0 {
+	if matches := svc.MatchPrefix(testModelName, []PrefixHash{101}).Matches; len(matches) != 0 {
 		t.Fatalf("successful Remove left stale memory: %+v", matches)
 	}
 	assertCursor(t, svc, key, cursor.StateHealthy, 12)

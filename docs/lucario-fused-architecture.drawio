@@ -1,0 +1,99 @@
+<mxfile host="app.diagrams.net" modified="2026-08-03T00:00:00.000Z" agent="Codex" version="24.7.17" type="device">
+  <diagram id="lucario-fused" name="Lucario 融合架构">
+    <mxGraphModel dx="1800" dy="1000" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2200" pageHeight="1250" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Event source -->
+        <mxCell id="source-zone" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#222222;strokeWidth=2;dashed=1;dashPattern=6 6;arcSize=5;" vertex="1" parent="1">
+          <mxGeometry x="25" y="140" width="350" height="720" as="geometry"/>
+        </mxCell>
+        <mxCell id="source-title" value="&lt;b&gt;事件来源&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=24;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="95" y="160" width="210" height="45" as="geometry"/>
+        </mxCell>
+        <mxCell id="producer" value="&lt;b&gt;Kafka Producer&lt;/b&gt;&lt;br&gt;Load / KVEvent 事件上报" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F4F4F4;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#555555;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=8;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="65" y="250" width="270" height="95" as="geometry"/>
+        </mxCell>
+        <mxCell id="kafka" value="&lt;b&gt;Kafka 消息队列&lt;/b&gt;&lt;br&gt;&lt;br&gt;实例负载 / PrefixHash 变更&lt;br&gt;周期快照与增量事件&lt;br&gt;可重放的事实源" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F1F1F1;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#555555;strokeWidth=2;fontColor=#111111;fontSize=18;arcSize=8;spacing=10;" vertex="1" parent="1">
+          <mxGeometry x="55" y="445" width="290" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="source-note" value="允许单次事件丢失；&lt;br&gt;由后续周期快照自动补全" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B8B8B8;strokeWidth=1;fontColor=#444444;fontSize=15;arcSize=8;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="75" y="705" width="250" height="90" as="geometry"/>
+        </mxCell>
+
+        <!-- Lucario system boundary -->
+        <mxCell id="lucario-zone" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#222222;strokeWidth=2;arcSize=3;" vertex="1" parent="1">
+          <mxGeometry x="420" y="25" width="1740" height="1140" as="geometry"/>
+        </mxCell>
+        <mxCell id="title" value="&lt;b&gt;Lucario&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=32;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="980" y="45" width="620" height="55" as="geometry"/>
+        </mxCell>
+        <mxCell id="leader-title" value="&lt;b&gt;当前 Leader&lt;/b&gt;（仅持有 lucario:leader lease 的副本激活消费与持久化）" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontSize=18;fontColor=#333333;" vertex="1" parent="1">
+          <mxGeometry x="470" y="115" width="1020" height="40" as="geometry"/>
+        </mxCell>
+
+        <!-- Processing pipeline -->
+        <mxCell id="ingress" value="&lt;b&gt;A · Kafka Ingress&lt;/b&gt;&lt;br&gt;&lt;br&gt;消费 Load / KVEvent&lt;br&gt;信封解码 · 路由&lt;br&gt;提交控制" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="475" y="180" width="250" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="decode" value="&lt;b&gt;B · Decode &amp;amp; Normalize&lt;/b&gt;&lt;br&gt;&lt;br&gt;解析 KVEventBatch&lt;br&gt;识别实例与上报时间&lt;br&gt;规范化业务字段" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="770" y="180" width="270" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="cursor" value="&lt;b&gt;C · Sequence Cursor&lt;/b&gt;&lt;br&gt;&lt;br&gt;确保 KV 事件可信&lt;br&gt;去重 · gap · stale&lt;br&gt;barrier / cursor" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="1085" y="180" width="260" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="memory" value="&lt;b&gt;D · 内存 Map 索引&lt;/b&gt;&lt;br&gt;&lt;br&gt;键：实例 / PrefixHash&lt;br&gt;值：最新 Load 快照与正反向索引&lt;br&gt;按上报时间覆盖，仅保留最新" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF7E5;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#2D8A20;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="1390" y="180" width="310" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="grpc" value="&lt;b&gt;在线查询 gRPC Server&lt;/b&gt;&lt;br&gt;&lt;br&gt;毫秒级读取内存最新状态&lt;br&gt;查询携带可容忍延迟阈值&lt;br&gt;超阈值实例视为无最新数据" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="1810" y="180" width="295" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="label-2" value="2. 解码" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=none;fontSize=12;fontStyle=1;fontColor=#222222;" vertex="1" parent="1"><mxGeometry x="705" y="150" width="105" height="25" as="geometry"/></mxCell>
+        <mxCell id="label-3" value="3. 规范化" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=none;fontSize=12;fontStyle=1;fontColor=#222222;" vertex="1" parent="1"><mxGeometry x="1015" y="150" width="110" height="25" as="geometry"/></mxCell>
+        <mxCell id="label-4" value="4. 覆盖更新" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=none;fontSize=12;fontStyle=1;fontColor=#222222;" vertex="1" parent="1"><mxGeometry x="1320" y="150" width="120" height="25" as="geometry"/></mxCell>
+        <mxCell id="label-9" value="9. 毫秒级读内存" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=none;fontSize=12;fontStyle=1;fontColor=#222222;" vertex="1" parent="1"><mxGeometry x="1680" y="150" width="155" height="25" as="geometry"/></mxCell>
+
+        <!-- Persistence and recovery -->
+        <mxCell id="sink" value="&lt;b&gt;E · Redis Sink&lt;/b&gt;&lt;br&gt;&lt;br&gt;持久化 PrefixHash / Load&lt;br&gt;snapshot + cursor&lt;br&gt;幂等写入与历史归档" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="980" y="485" width="285" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="recovery" value="&lt;b&gt;F · Recovery &amp;amp; Ready&lt;/b&gt;&lt;br&gt;&lt;br&gt;恢复 snapshot + cursor&lt;br&gt;Kafka 追平与索引重建&lt;br&gt;active / ready 状态控制" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=17;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="1390" y="485" width="305" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="redis" value="&lt;b&gt;Redis 持久化存储&lt;/b&gt;&lt;br&gt;&lt;br&gt;leader lease · snapshot · cursor&lt;br&gt;按时间序保存 Load / PrefixHash 历史&lt;br&gt;带保留期自动过期&lt;br&gt;&lt;b&gt;不在在线查询路径上&lt;/b&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;fillColor=#FFE3E3;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#CC1111;strokeWidth=2;fontColor=#111111;fontSize=18;spacing=8;size=18;" vertex="1" parent="1">
+          <mxGeometry x="885" y="805" width="430" height="215" as="geometry"/>
+        </mxCell>
+        <mxCell id="offline" value="&lt;b&gt;离线分析 Web 页面&lt;/b&gt;&lt;br&gt;&lt;br&gt;回看历史 Load / PrefixHash 趋势&lt;br&gt;解释历史调度决策&lt;br&gt;非在线服务路径" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EAF3FF;gradientColor=#FFFFFF;gradientDirection=north;strokeColor=#0055CC;strokeWidth=2;fontColor=#111111;fontSize=18;arcSize=9;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="1775" y="835" width="310" height="165" as="geometry"/>
+        </mxCell>
+        <mxCell id="consistency" value="&lt;b&gt;一致性边界&lt;/b&gt;&lt;br&gt;Evaluate → Stage → Redis Flush → Memory Commit → Kafka Commit&lt;br&gt;Redis 完整持久化后才提交 offset；重放通过 cursor 去重与幂等写入收敛。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#999999;strokeWidth=1;fontColor=#333333;fontSize=15;arcSize=8;spacing=8;" vertex="1" parent="1">
+          <mxGeometry x="470" y="1060" width="1195" height="75" as="geometry"/>
+        </mxCell>
+
+        <!-- Edges -->
+        <mxCell id="e-producer-kafka" value="持续上报" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="producer" target="kafka">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-kafka-ingress" value="1. 拉取并消费 record" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=15;fontStyle=1;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="kafka" target="ingress">
+          <mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="400" y="540"/><mxPoint x="400" y="260"/></Array></mxGeometry>
+        </mxCell>
+        <mxCell id="e-ingress-decode" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;" edge="1" parent="1" source="ingress" target="decode"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-decode-cursor" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;" edge="1" parent="1" source="decode" target="cursor"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-cursor-memory" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;" edge="1" parent="1" source="cursor" target="memory"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-memory-sink" value="5. StagedDelta" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="memory" target="sink"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1335" y="415"/><mxPoint x="1125" y="415"/></Array></mxGeometry></mxCell>
+        <mxCell id="e-sink-redis" value="6. Flush / Snapshot / 历史归档（仅 Leader）" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="sink" target="redis"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-redis-recovery" value="7. 恢复 snapshot + cursor" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=14;labelBackgroundColor=#FFFFFF;exitX=0.75;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="redis" target="recovery"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1205" y="735"/><mxPoint x="1542" y="735"/></Array></mxGeometry></mxCell>
+        <mxCell id="e-recovery-memory" value="8. 重建索引" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="recovery" target="memory"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-grpc-memory" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;dashed=1;dashPattern=6 6;" edge="1" parent="1" source="grpc" target="memory"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-recovery-grpc" value="追平后开放 ready gate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;dashed=1;dashPattern=6 6;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="recovery" target="grpc"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1750" y="560"/><mxPoint x="1750" y="265"/></Array></mxGeometry></mxCell>
+        <mxCell id="e-redis-offline" value="10. 查询历史（非在线路径）" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;strokeColor=#111111;strokeWidth=2;dashed=1;dashPattern=6 6;fontSize=14;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="redis" target="offline"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e-redis-lease" value="lease / renew" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;startArrow=block;startFill=1;endArrow=block;endFill=1;strokeColor=#CC1111;strokeWidth=2;dashed=1;dashPattern=6 6;fontSize=13;fontColor=#AA1111;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="redis" target="leader-title"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="690" y="910"/></Array></mxGeometry></mxCell>
+
+        <mxCell id="legend" value="&lt;b&gt;颜色语义：&lt;/b&gt;　蓝色＝处理与服务　　绿色＝在线内存索引　　红色＝Redis 持久化　　虚线＝读取、控制或非在线路径" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;fontSize=14;fontColor=#555555;" vertex="1" parent="1">
+          <mxGeometry x="470" y="1175" width="1450" height="30" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

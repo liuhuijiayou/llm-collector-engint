@@ -13,23 +13,38 @@ type Keys struct {
 func NewKeys(prefix string) Keys { return Keys{keys: newKeyspace(prefix)} }
 
 // Node 返回某个 PrefixHash 的节点 Hash key。
-func (k Keys) Node(hash kvcache.PrefixHash) string { return k.keys.node(hash) }
+func (k Keys) Node(modelName string, hash kvcache.PrefixHash) string {
+	return k.keys.node(modelName, hash)
+}
 
 // Worker 返回某个 worker 的反向索引 Set key。
-func (k Keys) Worker(w kvcache.WorkerKey) string { return k.keys.worker(w) }
+func (k Keys) Worker(modelName string, w kvcache.WorkerKey) string {
+	return k.keys.worker(modelName, w)
+}
 
 // Workers 返回 worker 注册表 Set key。
 //
 // 该注册表是 Layer F 枚举节点的入口：kedis 禁用了全局 SCAN
 // （commands.go:192 返回 ErrKedisNotSupport），只能靠它列出所有 worker，
 // 再经反向索引拿到全部 hash。
-func (k Keys) Workers() string { return k.keys.workers() }
+func (k Keys) Workers(modelName string) string { return k.keys.workers(modelName) }
+
+// Models 返回模型注册表 Set key。
+func (k Keys) Models() string { return k.keys.models() }
 
 // CursorWorkers 返回带过期时间的 cursor worker 注册表 ZSet key。
-func (k Keys) CursorWorkers() string { return k.keys.cursorWorkers() }
+func (k Keys) CursorWorkers(modelName string) string { return k.keys.cursorWorkers(modelName) }
 
 // Cursor 返回某个 worker 的 Layer C 游标 key。
-func (k Keys) Cursor(w kvcache.WorkerKey) string { return k.keys.cursor(w) }
+func (k Keys) Cursor(modelName string, w kvcache.WorkerKey) string {
+	return k.keys.cursor(modelName, w)
+}
+
+// EncodeModelName 返回 Redis key 中使用的模型编码。
+func EncodeModelName(modelName string) string { return encodeModelName(modelName) }
+
+// DecodeModelName 解析 Redis key 中使用的模型编码。
+func DecodeModelName(encoded string) (string, error) { return decodeModelName(encoded) }
 
 // LeaderEpoch 返回 leader epoch key。
 func (k Keys) LeaderEpoch() string { return k.keys.leaderEpoch() }

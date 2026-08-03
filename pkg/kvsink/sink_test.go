@@ -38,7 +38,7 @@ func TestFlushWritesNodeWorkerAndRegistry(t *testing.T) {
 	worker := testWorker()
 	parent := kvcache.PrefixHash(100)
 
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Puts: []kvcache.PlacementPut{
 			{Hash: 101, ParentHash: &parent, Medium: "GPU", UpdatedAt: time.Unix(1700000000, 0)},
@@ -50,15 +50,15 @@ func TestFlushWritesNodeWorkerAndRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := server.HGet(testPrefix+"kv:node:101", parentField); got != "100" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", parentField); got != "100" {
 		t.Fatalf("__parent=%q, want 100", got)
 	}
-	if got := server.HGet(testPrefix+"kv:node:101", "engine-1|0|GPU"); got != "1700000000" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", "engine-1|0|GPU"); got != "1700000000" {
 		t.Fatalf("placement=%q, want 1700000000", got)
 	}
-	assertSetMembers(t, server, testPrefix+"kv:worker:engine-1:0", "101")
-	assertSetMembers(t, server, testPrefix+"kv:workers", "engine-1|0")
-	if got, err := server.Get(testPrefix + "kv:cursor:engine-1:0"); err != nil || got != "healthy|42" {
+	assertSetMembers(t, server, testPrefix+testModelNamespace+"worker:engine-1:0", "101")
+	assertSetMembers(t, server, testPrefix+testModelNamespace+"workers", "engine-1|0")
+	if got, err := server.Get(testPrefix + testModelNamespace + "cursor:engine-1:0"); err != nil || got != "healthy|42" {
 		t.Fatalf("cursor=%q err=%v, want healthy|42", got, err)
 	}
 }
@@ -66,7 +66,7 @@ func TestFlushWritesNodeWorkerAndRegistry(t *testing.T) {
 func TestFlushRootNodeStoresEmptyParent(t *testing.T) {
 	sink, server := newTestSink(t)
 
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: testWorker(),
 		Puts:   []kvcache.PlacementPut{{Hash: 101, ParentHash: nil, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
@@ -75,14 +75,14 @@ func TestFlushRootNodeStoresEmptyParent(t *testing.T) {
 	}
 
 	// 根节点存空串，使恢复时可与「父 hash 为 0」区分。
-	if got := server.HGet(testPrefix+"kv:node:101", parentField); got != "" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", parentField); got != "" {
 		t.Fatalf("root __parent=%q, want empty string", got)
 	}
 }
 
 func TestFlushIsIdempotent(t *testing.T) {
 	sink, server := newTestSink(t)
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: testWorker(),
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
@@ -94,21 +94,21 @@ func TestFlushIsIdempotent(t *testing.T) {
 	}
 
 	// 重复 flush 不得产生重复 field 或重复 Set 成员。
-	fields, err := server.HKeys(testPrefix + "kv:node:101")
+	fields, err := server.HKeys(testPrefix + testModelNamespace + "node:101")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(fields) != 2 {
 		t.Fatalf("node fields=%v, want 2 (__parent + one placement)", fields)
 	}
-	assertSetMembers(t, server, testPrefix+"kv:worker:engine-1:0", "101")
-	assertSetMembers(t, server, testPrefix+"kv:workers", "engine-1|0")
+	assertSetMembers(t, server, testPrefix+testModelNamespace+"worker:engine-1:0", "101")
+	assertSetMembers(t, server, testPrefix+testModelNamespace+"workers", "engine-1|0")
 }
 
 func TestFlushDropRemovesFieldAndReverseIndex(t *testing.T) {
 	sink, server := newTestSink(t)
 	worker := testWorker()
-	put := kvcache.StagedDelta{
+	put := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Puts: []kvcache.PlacementPut{
 			{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)},
@@ -119,7 +119,7 @@ func TestFlushDropRemovesFieldAndReverseIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	drop := kvcache.StagedDelta{
+	drop := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Drops:  []kvcache.PlacementDrop{{Hash: 101, Media: []string{"CPU", "GPU"}, NodeRemoved: true}},
 	}
@@ -127,10 +127,10 @@ func TestFlushDropRemovesFieldAndReverseIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if server.Exists(testPrefix + "kv:node:101") {
+	if server.Exists(testPrefix + testModelNamespace + "node:101") {
 		t.Fatal("node key must be deleted once no placement remains")
 	}
-	if server.Exists(testPrefix + "kv:worker:engine-1:0") {
+	if server.Exists(testPrefix + testModelNamespace + "worker:engine-1:0") {
 		t.Fatal("empty worker set must not linger")
 	}
 }
@@ -141,7 +141,7 @@ func TestFlushDropKeepsNodeWhenOtherWorkerRemains(t *testing.T) {
 	workerB := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 1}
 
 	for _, worker := range []kvcache.WorkerKey{workerA, workerB} {
-		delta := kvcache.StagedDelta{
+		delta := kvcache.StagedDelta{ModelName: testModelName,
 			Worker: worker,
 			Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 		}
@@ -150,7 +150,7 @@ func TestFlushDropKeepsNodeWhenOtherWorkerRemains(t *testing.T) {
 		}
 	}
 
-	drop := kvcache.StagedDelta{
+	drop := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: workerA,
 		Drops:  []kvcache.PlacementDrop{{Hash: 101, Media: []string{"GPU"}, NodeRemoved: false}},
 	}
@@ -159,13 +159,13 @@ func TestFlushDropKeepsNodeWhenOtherWorkerRemains(t *testing.T) {
 	}
 
 	// engine-2 仍持有 placement，节点必须保留。
-	if !server.Exists(testPrefix + "kv:node:101") {
+	if !server.Exists(testPrefix + testModelNamespace + "node:101") {
 		t.Fatal("node must survive while another worker holds a placement")
 	}
-	if got := server.HGet(testPrefix+"kv:node:101", "engine-2|1|GPU"); got == "" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", "engine-2|1|GPU"); got == "" {
 		t.Fatal("other worker placement was removed")
 	}
-	if got := server.HGet(testPrefix+"kv:node:101", "engine-1|0|GPU"); got != "" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", "engine-1|0|GPU"); got != "" {
 		t.Fatal("target placement was not removed")
 	}
 }
@@ -173,14 +173,14 @@ func TestFlushDropKeepsNodeWhenOtherWorkerRemains(t *testing.T) {
 func TestFlushNetDeltaReplacesMediumAndKeepsReverseIndex(t *testing.T) {
 	sink, server := newTestSink(t)
 	worker := testWorker()
-	if err := sink.Flush(kvcache.StagedDelta{
+	if err := sink.Flush(kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Drops:  []kvcache.PlacementDrop{{Hash: 101, Media: []string{"GPU"}}},
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "CPU", UpdatedAt: time.Unix(2, 0)}},
@@ -188,18 +188,18 @@ func TestFlushNetDeltaReplacesMediumAndKeepsReverseIndex(t *testing.T) {
 	if err := sink.Flush(delta); err != nil {
 		t.Fatal(err)
 	}
-	if got := server.HGet(testPrefix+"kv:node:101", "engine-1|0|GPU"); got != "" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", "engine-1|0|GPU"); got != "" {
 		t.Fatalf("old GPU placement=%q, want removed", got)
 	}
-	if got := server.HGet(testPrefix+"kv:node:101", "engine-1|0|CPU"); got != "2" {
+	if got := server.HGet(testPrefix+testModelNamespace+"node:101", "engine-1|0|CPU"); got != "2" {
 		t.Fatalf("new CPU placement=%q, want 2", got)
 	}
-	assertSetMembers(t, server, testPrefix+"kv:worker:engine-1:0", "101")
+	assertSetMembers(t, server, testPrefix+testModelNamespace+"worker:engine-1:0", "101")
 }
 
 func TestFlushRejectsConflictingNetDelta(t *testing.T) {
 	sink, _ := newTestSink(t)
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: testWorker(),
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 		Drops:  []kvcache.PlacementDrop{{Hash: 101, Media: []string{"GPU"}}},
@@ -214,7 +214,7 @@ func TestFlushRejectsConflictingNetDelta(t *testing.T) {
 func TestFlushReclaimsNodeLeftWithOnlyMetadata(t *testing.T) {
 	sink, server := newTestSink(t)
 	worker := testWorker()
-	put := kvcache.StagedDelta{
+	put := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
@@ -222,7 +222,7 @@ func TestFlushReclaimsNodeLeftWithOnlyMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	drop := kvcache.StagedDelta{
+	drop := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Drops:  []kvcache.PlacementDrop{{Hash: 101, Media: []string{"GPU"}, NodeRemoved: false}},
 	}
@@ -230,7 +230,7 @@ func TestFlushReclaimsNodeLeftWithOnlyMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if server.Exists(testPrefix + "kv:node:101") {
+	if server.Exists(testPrefix + testModelNamespace + "node:101") {
 		t.Fatal("node with only metadata must be reclaimed")
 	}
 	if got := sink.Metrics().Snapshot().OrphanNodeReclaimed; got != 1 {
@@ -241,7 +241,7 @@ func TestFlushReclaimsNodeLeftWithOnlyMetadata(t *testing.T) {
 func TestFlushClearedRemovesWorkerFromRegistry(t *testing.T) {
 	sink, server := newTestSink(t)
 	worker := testWorker()
-	put := kvcache.StagedDelta{
+	put := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Puts: []kvcache.PlacementPut{
 			{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)},
@@ -252,7 +252,7 @@ func TestFlushClearedRemovesWorkerFromRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cleared := kvcache.StagedDelta{
+	cleared := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: worker,
 		Drops: []kvcache.PlacementDrop{
 			{Hash: 101, Media: []string{"GPU"}, NodeRemoved: true},
@@ -266,17 +266,17 @@ func TestFlushClearedRemovesWorkerFromRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, key := range []string{testPrefix + "kv:node:101", testPrefix + "kv:node:102", testPrefix + "kv:worker:engine-1:0"} {
+	for _, key := range []string{testPrefix + testModelNamespace + "node:101", testPrefix + testModelNamespace + "node:102", testPrefix + testModelNamespace + "worker:engine-1:0"} {
 		if server.Exists(key) {
 			t.Fatalf("key %q must be removed by clear", key)
 		}
 	}
 	// 注册表必须同步移除，否则 Layer F 会枚举到一个空 worker。
-	if members, _ := server.SMembers(testPrefix + "kv:workers"); len(members) != 0 {
+	if members, _ := server.SMembers(testPrefix + testModelNamespace + "workers"); len(members) != 0 {
 		t.Fatalf("registry=%v, want empty", members)
 	}
 	// 游标仍需保留：Clear Barrier 建立了新的可信基线。
-	if got, _ := server.Get(testPrefix + "kv:cursor:engine-1:0"); got != "healthy|7" {
+	if got, _ := server.Get(testPrefix + testModelNamespace + "cursor:engine-1:0"); got != "healthy|7" {
 		t.Fatalf("cursor=%q, want healthy|7", got)
 	}
 }
@@ -284,7 +284,7 @@ func TestFlushClearedRemovesWorkerFromRegistry(t *testing.T) {
 // Clear 一个从未写入过的 worker 必须幂等成功。
 func TestFlushClearedOnUnknownWorkerSucceeds(t *testing.T) {
 	sink, _ := newTestSink(t)
-	delta := kvcache.StagedDelta{Worker: testWorker(), Cleared: true, SeqHi: 1, CursorState: "healthy"}
+	delta := kvcache.StagedDelta{ModelName: testModelName, Worker: testWorker(), Cleared: true, SeqHi: 1, CursorState: "healthy"}
 	if err := sink.Flush(delta); err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestFlushClearedOnUnknownWorkerSucceeds(t *testing.T) {
 
 func TestFlushEmptyDeltaSkipsRedis(t *testing.T) {
 	sink, _ := newTestSink(t)
-	if err := sink.Flush(kvcache.StagedDelta{Worker: testWorker()}); err != nil {
+	if err := sink.Flush(kvcache.StagedDelta{ModelName: testModelName, Worker: testWorker()}); err != nil {
 		t.Fatal(err)
 	}
 	if got := sink.Metrics().Snapshot().FlushTotal; got != 0 {
@@ -302,7 +302,7 @@ func TestFlushEmptyDeltaSkipsRedis(t *testing.T) {
 
 func TestFlushCursorOnlyDeltaPersistsCursor(t *testing.T) {
 	sink, server := newTestSink(t)
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker:      testWorker(),
 		SeqHi:       9,
 		CursorState: "healthy",
@@ -310,13 +310,13 @@ func TestFlushCursorOnlyDeltaPersistsCursor(t *testing.T) {
 	if err := sink.Flush(delta); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := server.Get(testPrefix + "kv:cursor:engine-1:0"); err != nil || got != "healthy|9" {
+	if got, err := server.Get(testPrefix + testModelNamespace + "cursor:engine-1:0"); err != nil || got != "healthy|9" {
 		t.Fatalf("cursor=%q err=%v, want healthy|9", got, err)
 	}
-	if ttl := server.TTL(testPrefix + "kv:cursor:engine-1:0"); ttl != 72*time.Hour {
+	if ttl := server.TTL(testPrefix + testModelNamespace + "cursor:engine-1:0"); ttl != 72*time.Hour {
 		t.Fatalf("cursor TTL=%v, want 72h", ttl)
 	}
-	members, err := server.ZMembers(testPrefix + "kv:cursor-workers")
+	members, err := server.ZMembers(testPrefix + testModelNamespace + "cursor-workers")
 	if err != nil || len(members) != 1 || members[0] != "engine-1|0" {
 		t.Fatalf("cursor registry=%v err=%v, want engine-1|0", members, err)
 	}
@@ -330,10 +330,10 @@ func TestFlushBusinessFailureDoesNotAdvanceCursor(t *testing.T) {
 	sink.cfg.RetryBackoff = time.Microsecond
 
 	// 预先放入 String，令本次 HSET 稳定返回 WRONGTYPE。
-	if err := server.Set(testPrefix+"kv:node:101", "wrong-type"); err != nil {
+	if err := server.Set(testPrefix+testModelNamespace+"node:101", "wrong-type"); err != nil {
 		t.Fatal(err)
 	}
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: testWorker(),
 		Puts: []kvcache.PlacementPut{
 			{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)},
@@ -344,14 +344,14 @@ func TestFlushBusinessFailureDoesNotAdvanceCursor(t *testing.T) {
 	if err := sink.Flush(delta); err == nil {
 		t.Fatal("expected WRONGTYPE business write failure")
 	}
-	if server.Exists(testPrefix + "kv:cursor:engine-1:0") {
+	if server.Exists(testPrefix + testModelNamespace + "cursor:engine-1:0") {
 		t.Fatal("cursor advanced despite failed business write")
 	}
 }
 
 func TestFlushRejectsSeparatorInInstanceName(t *testing.T) {
 	sink, _ := newTestSink(t)
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: kvcache.WorkerKey{InstanceName: "bad|name"},
 		Puts:   []kvcache.PlacementPut{{Hash: 1, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
@@ -365,7 +365,7 @@ func TestFlushReturnsErrorWhenRedisUnavailable(t *testing.T) {
 	sink, server := newTestSink(t)
 	server.Close()
 
-	delta := kvcache.StagedDelta{
+	delta := kvcache.StagedDelta{ModelName: testModelName,
 		Worker: testWorker(),
 		Puts:   []kvcache.PlacementPut{{Hash: 101, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
@@ -379,9 +379,9 @@ func TestFlushReturnsErrorWhenRedisUnavailable(t *testing.T) {
 
 func TestShardIndexIsStableAndBounded(t *testing.T) {
 	worker := testWorker()
-	first := shardIndex(worker, 8)
+	first := shardIndex(testModelName, worker, 8)
 	for range 100 {
-		if got := shardIndex(worker, 8); got != first {
+		if got := shardIndex(testModelName, worker, 8); got != first {
 			t.Fatalf("shardIndex is not deterministic: %d vs %d", got, first)
 		}
 	}
@@ -390,7 +390,7 @@ func TestShardIndexIsStableAndBounded(t *testing.T) {
 	}
 	// 不同 rank 必须能落到不同分片（否则同实例多 rank 会互相阻塞）。
 	other := kvcache.WorkerKey{InstanceName: worker.InstanceName, AttnDPRank: 1}
-	if shardIndex(worker, 8) == shardIndex(other, 8) {
+	if shardIndex(testModelName, worker, 8) == shardIndex(testModelName, other, 8) {
 		t.Log("note: rank 0 and 1 collided on the same shard; acceptable but reduces parallelism")
 	}
 }

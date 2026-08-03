@@ -10,6 +10,7 @@ import (
 
 // Key identifies one independent engine sequence stream.
 type Key struct {
+	ModelName    string
 	InstanceName string
 	AttnDPRank   int
 }
@@ -99,7 +100,7 @@ type entry struct {
 	lastSequence uint64
 }
 
-// Tracker keeps an independent cursor per (InstanceName, AttnDPRank).
+// Tracker keeps an independent cursor per (ModelName, InstanceName, AttnDPRank).
 // Kafka partitions by InstanceName, so normal calls for one instance are
 // serialized; the mutex also makes inspection/restoration safe across partitions.
 type Tracker struct {

@@ -5,7 +5,7 @@
 //
 //  1. 不使用 SCAN。kedis 的 Scan 是永远返回 ErrKedisNotSupport 的桩函数
 //     （commands.go:192），替代品 KccScan 需要显式分片下标且并非所有 KCC 资源
-//     都支持。改用 kv:workers 注册表作为枚举入口。
+//     都支持。改用模型注册表与模型级 workers 注册表作为枚举入口。
 //
 //  2. 游标恢复 state 而非只恢复序号。只有序号无法区分「healthy，可接下一条」
 //     与「stale，须等 Clear Barrier」，误判为 healthy 会把不可信事件应用进索引。
@@ -36,7 +36,7 @@ import (
 // kedis → internal/kess，而 kess 的 init() 在缺少 kess-agent 配置时会 Fatalf，
 // 使本包无法在本地单测。
 //
-// 注意这里没有 Scan：全局 SCAN 在 kedis 中不可用，枚举完全依赖 kv:workers。
+// 注意这里没有 Scan：全局 SCAN 在 kedis 中不可用，枚举依赖精确注册表。
 type Commands interface {
 	SMembers(key string) *redis.StringSliceCmd
 	SScan(key string, cursor uint64, match string, count int64) *redis.ScanCmd
@@ -83,10 +83,14 @@ func (c Config) withDefaults() Config {
 
 // LoadResult 是一次 snapshot 加载的产物。
 type LoadResult struct {
+	Models  map[string]ModelLoadResult
+	Cursors map[cursor.Key]cursor.Snapshot
+	Stats   Stats
+}
+
+type ModelLoadResult struct {
 	Nodes        map[kvcache.PrefixHash]*kvcache.PrefixNode
 	WorkerHashes map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}
-	Cursors      map[cursor.Key]cursor.Snapshot
-	Stats        Stats
 }
 
 // Stats 汇总加载过程的观测数据。
@@ -116,67 +120,84 @@ func NewLoader(commands Commands, cfg Config) (*Loader, error) {
 
 // Load 执行三层精确查询重建 snapshot：
 //
-//	SMEMBERS kv:workers        → worker 全集
-//	SSCAN    kv:worker:{i}:{r} → 每个 worker 的 hash 集合（同时是节点枚举目录）
-//	HGETALL  kv:node:{hash}    → 节点的 parent 与 placements（pipeline 批量）
-//	GET      kv:cursor:{i}:{r} → Layer C 游标 (state, sequence)
+//	SMEMBERS kv:models                    → 模型全集
+//	SMEMBERS kv:model:{m}:workers         → 模型内 worker 全集
+//	SSCAN    kv:model:{m}:worker:{i}:{r}  → 每个 worker 的 hash 集合
+//	HGETALL  kv:model:{m}:node:{hash}     → 节点的 parent 与 placements
+//	GET      kv:model:{m}:cursor:{i}:{r}  → Layer C 游标
 //
 // 之所以能用反向索引替代全库扫描：cache.go:203 保证「无 placement 的 node 立即
 // 回收」，因此「所有 worker Set 的并集」恒等于「所有 node」。
 func (l *Loader) Load(ctx context.Context) (LoadResult, error) {
 	start := time.Now()
-	report := newReport()
-
-	placementWorkers, err := l.loadWorkers(ctx)
+	models, err := l.loadModels(ctx)
 	if err != nil {
 		return LoadResult{}, err
 	}
-	cursorWorkers, err := l.loadCursorWorkers(ctx)
-	if err != nil {
-		return LoadResult{}, err
+	result := LoadResult{
+		Models:  make(map[string]ModelLoadResult, len(models)),
+		Cursors: make(map[cursor.Key]cursor.Snapshot),
+		Stats:   Stats{Inconsistencies: make(map[string]int)},
 	}
-	workers := unionWorkers(placementWorkers, cursorWorkers)
-
-	workerHashes, maxSetSize, err := l.loadWorkerHashes(ctx, placementWorkers, report)
-	if err != nil {
-		return LoadResult{}, err
+	for _, modelName := range models {
+		report := newReport()
+		placementWorkers, err := l.loadWorkers(ctx, modelName)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		cursorWorkers, err := l.loadCursorWorkers(ctx, modelName)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		workers := unionWorkers(placementWorkers, cursorWorkers)
+		workerHashes, maxSetSize, err := l.loadWorkerHashes(ctx, modelName, placementWorkers, report)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		nodes, err := l.loadNodes(ctx, modelName, collectHashes(workerHashes), report)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		cursors, err := l.loadCursors(ctx, modelName, workers, report)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		reconcile(nodes, workerHashes, report)
+		result.Models[modelName] = ModelLoadResult{Nodes: nodes, WorkerHashes: workerHashes}
+		for key, snapshot := range cursors {
+			result.Cursors[key] = snapshot
+		}
+		result.Stats.Workers += len(workers)
+		result.Stats.NodesLoaded += len(nodes)
+		result.Stats.PlacementsTotal += countPlacements(nodes)
+		if maxSetSize > result.Stats.WorkerSetMax {
+			result.Stats.WorkerSetMax = maxSetSize
+		}
+		for kind, count := range report.counts() {
+			result.Stats.Inconsistencies[kind] += count
+		}
 	}
+	result.Stats.Duration = time.Since(start)
+	return result, nil
+}
 
-	nodes, err := l.loadNodes(ctx, collectHashes(workerHashes), report)
+func (l *Loader) loadModels(ctx context.Context) ([]string, error) {
+	models, err := l.stringSliceWithRetry(ctx, func() *redis.StringSliceCmd {
+		return l.commands.SMembers(l.keys.Models())
+	})
 	if err != nil {
-		return LoadResult{}, err
+		return nil, fmt.Errorf("kvrecover: read model registry: %w", err)
 	}
-
-	cursors, err := l.loadCursors(ctx, workers, report)
-	if err != nil {
-		return LoadResult{}, err
-	}
-
-	// 校验并自愈：修正内存，不写回 Redis，保留 evidence 便于事后分析。
-	reconcile(nodes, workerHashes, report)
-
-	return LoadResult{
-		Nodes:        nodes,
-		WorkerHashes: workerHashes,
-		Cursors:      cursors,
-		Stats: Stats{
-			Workers:         len(workers),
-			NodesLoaded:     len(nodes),
-			PlacementsTotal: countPlacements(nodes),
-			WorkerSetMax:    maxSetSize,
-			Duration:        time.Since(start),
-			Inconsistencies: report.counts(),
-		},
-	}, nil
+	return models, nil
 }
 
 // loadWorkers 读取 worker 注册表。
 //
 // 注册表缺失（首次部署、或 Redis 被清空）不是错误：返回空集合，
 // 后续完全依赖 Kafka 重放建立状态。
-func (l *Loader) loadWorkers(ctx context.Context) ([]kvcache.WorkerKey, error) {
+func (l *Loader) loadWorkers(ctx context.Context, modelName string) ([]kvcache.WorkerKey, error) {
 	members, err := l.stringSliceWithRetry(ctx, func() *redis.StringSliceCmd {
-		return l.commands.SMembers(l.keys.Workers())
+		return l.commands.SMembers(l.keys.Workers(modelName))
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kvrecover: read worker registry: %w", err)
@@ -197,15 +218,15 @@ func (l *Loader) loadWorkers(ctx context.Context) ([]kvcache.WorkerKey, error) {
 
 // loadCursorWorkers 从独立的过期注册表读取仍可恢复的 cursor。
 // Clear 会移除 placement worker，但 cursor 在 TTL 内仍需作为可信序号基线恢复。
-func (l *Loader) loadCursorWorkers(ctx context.Context) ([]kvcache.WorkerKey, error) {
+func (l *Loader) loadCursorWorkers(ctx context.Context, modelName string) ([]kvcache.WorkerKey, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := time.Now().Unix()
-	if err := l.commands.ZRemRangeByScore(l.keys.CursorWorkers(), "-inf", strconv.FormatInt(now, 10)).Err(); err != nil {
+	if err := l.commands.ZRemRangeByScore(l.keys.CursorWorkers(modelName), "-inf", strconv.FormatInt(now, 10)).Err(); err != nil {
 		return nil, fmt.Errorf("kvrecover: prune cursor worker registry: %w", err)
 	}
-	members, err := l.commands.ZRangeByScore(l.keys.CursorWorkers(), &redis.ZRangeBy{
+	members, err := l.commands.ZRangeByScore(l.keys.CursorWorkers(modelName), &redis.ZRangeBy{
 		Min: strconv.FormatInt(now+1, 10), Max: "+inf",
 	}).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
@@ -238,7 +259,7 @@ func unionWorkers(groups ...[]kvcache.WorkerKey) []kvcache.WorkerKey {
 }
 
 // loadWorkerHashes 并发读取每个 worker 的反向索引。
-func (l *Loader) loadWorkerHashes(ctx context.Context, workers []kvcache.WorkerKey, report *report) (map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}, int64, error) {
+func (l *Loader) loadWorkerHashes(ctx context.Context, modelName string, workers []kvcache.WorkerKey, report *report) (map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}, int64, error) {
 	var (
 		mu         sync.Mutex
 		result     = make(map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}, len(workers))
@@ -255,7 +276,7 @@ func (l *Loader) loadWorkerHashes(ctx context.Context, workers []kvcache.WorkerK
 			limit <- struct{}{}
 			defer func() { <-limit }()
 
-			hashes, size, err := l.scanWorkerSet(ctx, worker, report)
+			hashes, size, err := l.scanWorkerSet(ctx, modelName, worker, report)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -287,8 +308,8 @@ func (l *Loader) loadWorkerHashes(ctx context.Context, workers []kvcache.WorkerK
 // scanWorkerSet 用 SSCAN 游标遍历单个 worker 的 hash 集合。
 //
 // SSCAN 在 kedis 中是可用的（commands.go:201），只有全局 Scan 被禁。
-func (l *Loader) scanWorkerSet(ctx context.Context, worker kvcache.WorkerKey, report *report) (map[kvcache.PrefixHash]struct{}, int64, error) {
-	key := l.keys.Worker(worker)
+func (l *Loader) scanWorkerSet(ctx context.Context, modelName string, worker kvcache.WorkerKey, report *report) (map[kvcache.PrefixHash]struct{}, int64, error) {
+	key := l.keys.Worker(modelName, worker)
 	hashes := make(map[kvcache.PrefixHash]struct{})
 	var cursorValue uint64
 	for {
@@ -323,7 +344,7 @@ func (l *Loader) scanWorkerSet(ctx context.Context, worker kvcache.WorkerKey, re
 }
 
 // loadNodes 用 pipeline 分批 HGETALL 读取节点。
-func (l *Loader) loadNodes(ctx context.Context, hashes []kvcache.PrefixHash, report *report) (map[kvcache.PrefixHash]*kvcache.PrefixNode, error) {
+func (l *Loader) loadNodes(ctx context.Context, modelName string, hashes []kvcache.PrefixHash, report *report) (map[kvcache.PrefixHash]*kvcache.PrefixNode, error) {
 	nodes := make(map[kvcache.PrefixHash]*kvcache.PrefixNode, len(hashes))
 	for start := 0; start < len(hashes); start += l.cfg.PipelineDepth {
 		if err := ctx.Err(); err != nil {
@@ -335,7 +356,7 @@ func (l *Loader) loadNodes(ctx context.Context, hashes []kvcache.PrefixHash, rep
 		pipeline := l.commands.Pipeline()
 		cmds := make([]*redis.StringStringMapCmd, len(batch))
 		for index, hash := range batch {
-			cmds[index] = pipeline.HGetAll(l.keys.Node(hash))
+			cmds[index] = pipeline.HGetAll(l.keys.Node(modelName, hash))
 		}
 		// pipeline.Exec 在任一命令报错时返回错误，但已成功的命令结果仍可读；
 		// 因此这里不直接返回，而是逐条检查。redis.Nil 表示 key 不存在。
@@ -408,13 +429,13 @@ func (l *Loader) decodeNode(hash kvcache.PrefixHash, fields map[string]string, r
 //
 // 游标缺失时**不填充该 worker**：Tracker 会把它当作 StateUninitialized，
 // 从而要求一个 Clear Barrier 才能建立可信基线。这比猜一个 healthy 状态安全。
-func (l *Loader) loadCursors(ctx context.Context, workers []kvcache.WorkerKey, report *report) (map[cursor.Key]cursor.Snapshot, error) {
+func (l *Loader) loadCursors(ctx context.Context, modelName string, workers []kvcache.WorkerKey, report *report) (map[cursor.Key]cursor.Snapshot, error) {
 	cursors := make(map[cursor.Key]cursor.Snapshot, len(workers))
 	for _, worker := range workers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		value, err := l.commands.Get(l.keys.Cursor(worker)).Result()
+		value, err := l.commands.Get(l.keys.Cursor(modelName, worker)).Result()
 		if errors.Is(err, redis.Nil) {
 			report.add(KindMissingCursor)
 			continue
@@ -430,7 +451,7 @@ func (l *Loader) loadCursors(ctx context.Context, workers []kvcache.WorkerKey, r
 			report.add(KindReadError)
 			continue
 		}
-		cursors[cursor.Key{InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}] = cursor.Snapshot{
+		cursors[cursor.Key{ModelName: modelName, InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}] = cursor.Snapshot{
 			State:        cursor.ParseState(state),
 			LastSequence: sequence,
 		}
