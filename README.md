@@ -25,30 +25,24 @@ lucario
 
 - `MY_POD_NAME` 必须是单个文件名，用于生成日志目录。
 - Kafka consumer group 为 `${KWS_SERVICE_NAME}-${KWS_SERVICE_PAZ}-${KWS_SERVICE_STAGE}-kv-leader` 的全小写形式。
-- `KCONF_KEY` 指向 JSON 运行配置。
+- `KCONF_KEY` 指向 YAML 运行配置。
 - `AUTO_PORT0` 是所有副本监听的 HTTP 端口。
 - `AUTO_PORT1` 是每个实例启动的 KESS gRPC 端口。
 
 日志写入 `/home/web_server/kuaishou-runner/logs/$MY_POD_NAME/lucario.log`，单文件达到 100MB 时轮转，最多保留 10 个历史文件。
 
-```json
-{
-  "kess_service_name": "lucario",
-  "bizdef": "your_bizdef",
-  "kafka_topic": "lucario-events",
-  "kafka_partition_count": 4,
-  "redis_resource": "lucario",
-  "engine_metrics_retention_seconds": 3600,
-  "leader_lease_seconds": 15,
-  "leader_renew_seconds": 5,
-  "k8s_map": {
-    "cluster-a": "<KUBECONFIG_YAML>"
-  },
-  "excluded_dc": "",
-  "discovery_k8s": {
-    "port_env_key": "AUTO_PORT3"
-  }
-}
+```yaml
+kafka_topic: lucario-events
+kafka_partition_count: 4
+redis_resource: lucario
+engine_metrics_retention_seconds: 3600
+leader_lease_seconds: 15
+leader_renew_seconds: 5
+k8s_map:
+  cluster-a: "<KUBECONFIG_YAML>"
+excluded_dc: ""
+discovery_k8s:
+  port_env_key: AUTO_PORT3
 ```
 
 `discovery_k8s.port_env_key` 默认是 `AUTO_PORT3`。

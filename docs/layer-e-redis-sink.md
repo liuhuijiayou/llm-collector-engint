@@ -377,8 +377,8 @@ recovery watermark，也无需 seek 能力。
 
 ## 7. 配置项
 
-> 实现修正：本项目 `pkg/config` 用 **JSON tag + Kconf**（非 yaml），
-> 且采用平铺字段而非嵌套 struct，以对齐既有风格。
+> 实现修正：本项目 `pkg/config` 使用 `sigs.k8s.io/yaml` 严格解析 Kconf，
+> 保留 JSON tag，并采用平铺字段而非嵌套 struct，以对齐既有风格。
 
 新增到 `pkg/config/config.go` 的 `Runtime`：
 

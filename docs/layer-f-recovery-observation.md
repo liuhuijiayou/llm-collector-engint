@@ -208,7 +208,7 @@ leader lease 丢失都会终止启动，不允许用过期 snapshot 降级对外
 
 ## 7. 配置项
 
-> 实现修正：本项目 `pkg/config` 用 **JSON tag + Kconf**（非 yaml），平铺字段。
+> 实现修正：本项目 `pkg/config` 使用 `sigs.k8s.io/yaml` 严格解析 Kconf，保留 JSON tag，字段平铺。
 
 Layer F 相关字段（完整列表见 layer-e-redis-sink.md §7）：
 

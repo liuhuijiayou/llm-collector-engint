@@ -40,7 +40,7 @@ type Consumer struct {
 	partitionProgress  map[int32]kvrecover.PartitionProgress
 }
 
-func New(topic, group, bizdef string, expectedPartitions int, isLeader func() bool, kv *kvcache.Service, metrics *enginemetrics.Service) (*Consumer, error) {
+func New(topic, group string, expectedPartitions int, isLeader func() bool, kv *kvcache.Service, metrics *enginemetrics.Service) (*Consumer, error) {
 	if isLeader == nil {
 		return nil, fmt.Errorf("isLeader is required")
 	}
@@ -58,7 +58,10 @@ func New(topic, group, bizdef string, expectedPartitions int, isLeader func() bo
 		partitionProgress:  make(map[int32]kvrecover.PartitionProgress, expectedPartitions),
 	}
 	consumer, err := fwkafka.NewKsKafkaConsumerWithParameter(fwkafka.ConsumerParameter{
-		BizDif: bizdef, Name: "lucario", Topic: topic, GroupID: group,
+		BizDif:               "public",
+		Name:                 "lucario",
+		Topic:                topic,
+		GroupID:              group,
 		ManualCommit:         true,
 		ManualMark:           true,
 		IsFirstConsumeOldest: true,

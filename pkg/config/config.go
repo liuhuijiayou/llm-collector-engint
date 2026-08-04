@@ -2,7 +2,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,15 +10,15 @@ import (
 	"time"
 
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/kconf"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/yaml"
 )
 
 type Runtime struct {
-	Bizdef                        string            `json:"bizdef"`
-	KESSServiceName               string            `json:"kess_service_name"`
 	KafkaTopic                    string            `json:"kafka_topic"`
 	KafkaPartitionCount           int               `json:"kafka_partition_count"`
 	RedisResource                 string            `json:"redis_resource"`
-	EngineMetricsRetentionSeconds int               `json:"engine_engine_metrics_retention_seconds"`
+	EngineMetricsRetentionSeconds int               `json:"engine_metrics_retention_seconds"`
 	LeaderLeaseSeconds            int               `json:"leader_lease_seconds"`
 	LeaderRenewSeconds            int               `json:"leader_renew_seconds"`
 	K8SMap                        map[string]string `json:"k8s_map"`
@@ -82,17 +81,24 @@ func Load() (Runtime, error) {
 }
 
 func Parse(raw string) (Runtime, error) {
+	decoder := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(raw), 4096)
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return Runtime{}, fmt.Errorf("decode kconf YAML: %w", err)
+	}
+	if err := decoder.Decode(&document); err != io.EOF {
+		if err != nil {
+			return Runtime{}, fmt.Errorf("decode kconf YAML: %w", err)
+		}
+		return Runtime{}, fmt.Errorf("decode kconf YAML: multiple documents")
+	}
+
 	var cfg Runtime
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cfg); err != nil {
-		return Runtime{}, fmt.Errorf("decode kconf JSON: %w", err)
+	if err := yaml.UnmarshalStrict([]byte(raw), &cfg); err != nil {
+		return Runtime{}, fmt.Errorf("decode kconf YAML: %w", err)
 	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return Runtime{}, fmt.Errorf("decode kconf JSON: trailing data")
-	}
-	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.RedisResource == "" {
-		return Runtime{}, fmt.Errorf("kconf JSON has required empty fields")
+	if cfg.KafkaTopic == "" || cfg.RedisResource == "" {
+		return Runtime{}, fmt.Errorf("kconf YAML has required empty fields")
 	}
 	if cfg.KafkaPartitionCount <= 0 {
 		return Runtime{}, fmt.Errorf("kafka_partition_count must be positive")

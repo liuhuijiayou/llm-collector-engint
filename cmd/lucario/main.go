@@ -176,8 +176,9 @@ func run() error {
 		httpErr <- httpServer.Serve(listener)
 	}()
 
+	serviceName := os.Getenv("KWS_SERVICE_NAME")
 	group, err := consumerGroup(
-		os.Getenv("KWS_SERVICE_NAME"),
+		serviceName,
 		os.Getenv("KWS_SERVICE_PAZ"),
 		os.Getenv("KWS_SERVICE_STAGE"),
 	)
@@ -219,7 +220,7 @@ func run() error {
 		default:
 		}
 	}
-	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.Bizdef, cfg.KafkaPartitionCount,
+	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.KafkaPartitionCount,
 		func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
 	if err != nil {
 		return fmt.Errorf("create Kafka consumer: %w", err)
@@ -228,8 +229,8 @@ func run() error {
 		return fmt.Errorf("service startup: %w", err)
 	}
 	rpcServer, err = kess.NewRPCServer(
-		kess.WithServiceName(cfg.KESSServiceName),
-		kess.WithBizdef(cfg.Bizdef),
+		kess.WithServiceName(serviceName),
+		kess.WithBizdef("public"),
 		kess.WithPort(cfg.GRPCPort),
 		kess.WithUnaryServerInterceptor(grpcAPI.UnaryInterceptor),
 	)

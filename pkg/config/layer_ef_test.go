@@ -11,7 +11,7 @@ import (
 // 因此这些用例在本地可能无法执行；它们的价值在 CI 环境。
 
 func layerEFConfig(extra string) string {
-	base := `{"bizdef":"b","kess_service_name":"s","kafka_topic":"t","kafka_partition_count":4,"redis_resource":"r",` +
+	base := `{"kafka_topic":"t","kafka_partition_count":4,"redis_resource":"r",` +
 		`"engine_metrics_retention_seconds":600,"leader_lease_seconds":10,"leader_renew_seconds":3`
 	if extra != "" {
 		base += "," + extra

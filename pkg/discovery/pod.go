@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -48,6 +49,7 @@ func newPodController(clusterName, kubeconfig string, enqueue func(string)) (*po
 	if err != nil {
 		return nil, fmt.Errorf("build Kubernetes REST config: %w", err)
 	}
+	restConfig.UserAgent = os.Getenv("KWS_SERVICE_NAME")
 	client, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("create Kubernetes client: %w", err)
