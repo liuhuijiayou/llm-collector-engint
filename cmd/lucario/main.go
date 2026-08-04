@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"log/slog"
 	"net"
@@ -32,12 +31,6 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var (
-	version = "dev"
-	commit  = "unknown"
-	date    = "unknown"
-)
-
 const (
 	shutdownTimeout     = 10 * time.Second
 	startupTimeout      = time.Minute
@@ -52,13 +45,6 @@ func main() {
 }
 
 func run() error {
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("lucario %s (commit=%s, built=%s)\n", version, commit, date)
-		return nil
-	}
 	logger, logFile, err := newLogger()
 	if err != nil {
 		return fmt.Errorf("create logger: %w", err)

@@ -12,14 +12,7 @@ ENV GOPROXY=https://goproxy.corp.kuaishou.com,direct CGO_ENABLED=0
 RUN go mod download
 COPY . .
 COPY --from=web-builder /web/dist ./web/dist
-RUN BUILD_VERSION="$(git describe --tags --always)" && \
-    BUILD_COMMIT="$(git rev-parse --short=8 HEAD)" && \
-    BUILD_DATE="$(git show -s --format=%cI HEAD)" && \
-    go build -ldflags="-s -w \
-    -X main.version=${BUILD_VERSION} \
-    -X main.commit=${BUILD_COMMIT} \
-    -X main.date=${BUILD_DATE}" \
-    -o /lucario ./cmd/lucario/
+RUN go build -ldflags="-s -w" -o /lucario ./cmd/lucario/
 
 FROM registry.corp.kuaishou.com/ksbase/os/os/kwaios:1.0.1-runner
 RUN curl -fL --retry 3 --retry-connrefused -o /usr/local/bin/kcsize http://bs3-hb1.internal/image-kcsize/kcsize && \
