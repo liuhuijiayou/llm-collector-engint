@@ -70,6 +70,7 @@ lucario
 - [存储模型](docs/storage.md)
 - [gRPC 与 HTTP 接口](docs/api.md)
 - [前端开发与调试](docs/frontend.md)
+- [性能微基准与首版基线](docs/performance-baseline.md)
 
 ## Container image
 
