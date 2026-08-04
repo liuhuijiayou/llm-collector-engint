@@ -41,7 +41,7 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 	if request == nil {
 		return nil, status.Error(codes.InvalidArgument, "model is required")
 	}
-	model := strings.TrimSpace(request.GetModel())
+	model := request.GetModel()
 	if model == "" {
 		return nil, status.Error(codes.InvalidArgument, "model is required")
 	}
@@ -55,18 +55,29 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 	for _, snapshot := range snapshots {
 		item := &pb.EngineMetricsInstance{
 			Address: snapshot.Instance.Address,
-			Load1:   metricMean(snapshot.Metrics["sglang:load1"]),
+			Load1:   load1(snapshot.Instance.Name, snapshot.Metrics),
 		}
 		response.Instances = append(response.Instances, item)
 	}
 	return response, nil
 }
 
+func load1(podName string, metrics map[string]events.MetricFamily) *float64 {
+	metric := "sglang:load1"
+	switch {
+	case strings.Contains(podName, "prefill"):
+		metric = "sglang:ttft_slo_rate"
+	case strings.Contains(podName, "decode"):
+		metric = "sglang:tpot_slo_rate"
+	}
+	return metricMean(metrics[metric])
+}
+
 func engineMetricsMaxAge(requestedMs int64) (time.Duration, error) {
 	if requestedMs <= 0 {
 		return 0, status.Error(codes.InvalidArgument, "max_age_ms must be positive")
 	}
-	const maxDurationMilliseconds = int64(^uint64(0)>>1) / int64(time.Millisecond)
+	const maxDurationMilliseconds = math.MaxInt64 / int64(time.Millisecond)
 	if requestedMs > maxDurationMilliseconds {
 		return 0, status.Error(codes.InvalidArgument, "max_age_ms is too large")
 	}

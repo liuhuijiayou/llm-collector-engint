@@ -49,3 +49,28 @@ func TestMetricMean(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad1(t *testing.T) {
+	metrics := map[string]events.MetricFamily{
+		"sglang:ttft_slo_rate": {Samples: []events.MetricSample{{Value: 1}, {Value: 3}}},
+		"sglang:tpot_slo_rate": {Samples: []events.MetricSample{{Value: 4}, {Value: 6}}},
+		"sglang:load1":         {Samples: []events.MetricSample{{Value: 7}, {Value: 9}}},
+	}
+	for _, test := range []struct {
+		podName string
+		metrics map[string]events.MetricFamily
+		want    *float64
+	}{
+		{podName: "worker-prefill-0", metrics: metrics, want: float64Pointer(2)},
+		{podName: "worker-decode-0", metrics: metrics, want: float64Pointer(5)},
+		{podName: "worker-0", metrics: metrics, want: float64Pointer(8)},
+		{podName: "worker-prefill-0", metrics: map[string]events.MetricFamily{"sglang:load1": metrics["sglang:load1"]}},
+	} {
+		got := load1(test.podName, test.metrics)
+		if got == nil && test.want != nil || got != nil && (test.want == nil || *got != *test.want) {
+			t.Errorf("load1(%q) = %v, want %v", test.podName, got, test.want)
+		}
+	}
+}
+
+func float64Pointer(value float64) *float64 { return &value }
