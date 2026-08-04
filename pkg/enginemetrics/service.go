@@ -82,29 +82,22 @@ func (svc *Service) Retention() time.Duration { return svc.retention }
 
 // Handle updates the current snapshot and persists leader history.
 func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
-	if err := msg.Validate(); err != nil {
-		return events.Result{Disposition: events.Drop, Err: err}
-	}
-	return svc.handle(msg, isLeader)
-}
-
-func (svc *Service) handle(event events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
-	observedAt, err := time.Parse(time.RFC3339Nano, event.ObservedAt)
+	observedAt, err := time.Parse(time.RFC3339Nano, msg.ObservedAt)
 	if err != nil {
 		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("invalid observed_at: %w", err)}
 	}
 	now := svc.now()
 	if observedAt.After(now) {
-		slog.Warn("clamp future engine metrics observed_at", "cluster_name", event.ClusterName, "pod_uid", event.PodUID, "observed_at", event.ObservedAt, "now", now)
+		slog.Warn("clamp future engine metrics observed_at", "cluster_name", msg.ClusterName, "pod_uid", msg.PodUID, "observed_at", msg.ObservedAt, "now", now)
 		observedAt = now
 	}
-	instance, ok := svc.discovery.GetInstance(event.ClusterName, event.PodUID)
+	instance, ok := svc.discovery.GetInstance(msg.ClusterName, msg.PodUID)
 	if !ok {
-		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("engine metrics Pod is not discovered: cluster=%s pod_uid=%s", event.ClusterName, event.PodUID)}
+		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("engine metrics Pod is not discovered: cluster=%s pod_uid=%s", msg.ClusterName, msg.PodUID)}
 	}
 
 	observedMs := observedAt.UnixMilli()
-	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: event.Metrics}
+	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: msg.Metrics}
 	key := discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 
 	svc.mu.Lock()
@@ -283,12 +276,15 @@ func (svc *Service) store(snapshot Snapshot, now time.Time) error {
 		return fmt.Errorf("encode metrics data: %w", err)
 	}
 	observedMs := snapshot.ObservedMs
+	dataTTL := time.UnixMilli(observedMs).Add(svc.retention + dataTTLGrace).Sub(now)
+	if dataTTL <= 0 {
+		return fmt.Errorf("metrics data TTL must be positive: %v", dataTTL)
+	}
 	model := snapshot.Instance.ModelName
 	indexKey := modelIndexKey(model)
 	member := fmt.Sprintf("%s/%s/%d", snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs)
 	_, err = svc.commands.TxPipelined(func(pipe goredis.Pipeliner) error {
-		pipe.Set(dataKey(model, snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs), payload,
-			time.UnixMilli(observedMs).Add(svc.retention+dataTTLGrace).Sub(now))
+		pipe.Set(dataKey(model, snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs), payload, dataTTL)
 		pipe.ZAdd(indexKey, &goredis.Z{Score: float64(observedMs), Member: member})
 		pipe.ZRemRangeByScore(indexKey, "0", "("+strconv.FormatInt(now.Add(-svc.retention).UnixMilli(), 10))
 		pipe.Expire(indexKey, svc.retention)

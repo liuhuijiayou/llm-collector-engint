@@ -144,6 +144,15 @@ func TestStoreFailureDropsWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsNonPositiveDataTTL(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	svc := &Service{retention: time.Hour}
+	snapshot := Snapshot{ObservedMs: now.Add(-svc.retention - dataTTLGrace).UnixMilli()}
+	if err := svc.store(snapshot, now); err == nil {
+		t.Fatal("store accepted non-positive data TTL")
+	}
+}
+
 func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	retention := 10 * time.Minute
