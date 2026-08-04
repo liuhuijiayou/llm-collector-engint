@@ -14,17 +14,17 @@ import (
 )
 
 type Runtime struct {
-	Bizdef                  string            `json:"bizdef"`
-	KESSServiceName         string            `json:"kess_service_name"`
-	KafkaTopic              string            `json:"kafka_topic"`
-	KafkaPartitionCount     int               `json:"kafka_partition_count"`
-	RedisResource           string            `json:"redis_resource"`
-	MetricsRetentionSeconds int               `json:"engine_metrics_retention_seconds"`
-	LeaderLeaseSeconds      int               `json:"leader_lease_seconds"`
-	LeaderRenewSeconds      int               `json:"leader_renew_seconds"`
-	K8SMap                  map[string]string `json:"k8s_map"`
-	ExcludedDC              string            `json:"excluded_dc"`
-	DiscoveryK8S            *DiscoveryK8S     `json:"discovery_k8s"`
+	Bizdef                        string            `json:"bizdef"`
+	KESSServiceName               string            `json:"kess_service_name"`
+	KafkaTopic                    string            `json:"kafka_topic"`
+	KafkaPartitionCount           int               `json:"kafka_partition_count"`
+	RedisResource                 string            `json:"redis_resource"`
+	EngineMetricsRetentionSeconds int               `json:"engine_engine_metrics_retention_seconds"`
+	LeaderLeaseSeconds            int               `json:"leader_lease_seconds"`
+	LeaderRenewSeconds            int               `json:"leader_renew_seconds"`
+	K8SMap                        map[string]string `json:"k8s_map"`
+	ExcludedDC                    string            `json:"excluded_dc"`
+	DiscoveryK8S                  *DiscoveryK8S     `json:"discovery_k8s"`
 
 	// Layer E：Redis Sink。把内存账本变更同步写入 Redis 作为恢复用 snapshot。
 	//
@@ -66,7 +66,7 @@ func Load() (Runtime, error) {
 	}
 	raw, err := kconf.GetStringConfig(key)
 	if err != nil {
-		return Runtime{}, fmt.Errorf("read Kconf %q: %w", key, err)
+		return Runtime{}, fmt.Errorf("read kconf %q: %w", key, err)
 	}
 	cfg, err := Parse(string(raw))
 	if err != nil {
@@ -86,22 +86,22 @@ func Parse(raw string) (Runtime, error) {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
-		return Runtime{}, fmt.Errorf("decode Kconf JSON: %w", err)
+		return Runtime{}, fmt.Errorf("decode kconf JSON: %w", err)
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return Runtime{}, fmt.Errorf("decode Kconf JSON: trailing data")
+		return Runtime{}, fmt.Errorf("decode kconf JSON: trailing data")
 	}
 	if cfg.KESSServiceName == "" || cfg.Bizdef == "" || cfg.KafkaTopic == "" || cfg.RedisResource == "" {
-		return Runtime{}, fmt.Errorf("Kconf JSON has required empty fields")
+		return Runtime{}, fmt.Errorf("kconf JSON has required empty fields")
 	}
 	if cfg.KafkaPartitionCount <= 0 {
 		return Runtime{}, fmt.Errorf("kafka_partition_count must be positive")
 	}
-	if cfg.MetricsRetentionSeconds <= 0 {
+	if cfg.EngineMetricsRetentionSeconds <= 0 {
 		return Runtime{}, fmt.Errorf("engine_metrics_retention_seconds must be positive")
 	}
 	const maxDurationSeconds = int64(^uint64(0)>>1) / int64(time.Second)
-	if int64(cfg.MetricsRetentionSeconds) > maxDurationSeconds {
+	if int64(cfg.EngineMetricsRetentionSeconds) > maxDurationSeconds {
 		return Runtime{}, fmt.Errorf("engine_metrics_retention_seconds is too large")
 	}
 	if cfg.LeaderLeaseSeconds <= 0 || cfg.LeaderRenewSeconds <= 0 || cfg.LeaderLeaseSeconds <= cfg.LeaderRenewSeconds {
@@ -182,7 +182,7 @@ func (c Runtime) CatchUpIdle() time.Duration {
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
 func (c Runtime) Renew() time.Duration { return time.Duration(c.LeaderRenewSeconds) * time.Second }
 func (c Runtime) MetricsRetention() time.Duration {
-	return time.Duration(c.MetricsRetentionSeconds) * time.Second
+	return time.Duration(c.EngineMetricsRetentionSeconds) * time.Second
 }
 
 func envPort(name string) (int, error) {

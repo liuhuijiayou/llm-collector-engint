@@ -28,7 +28,7 @@ func (d staticDiscovery) ListInstances(model, _ string) []discovery.Instance {
 
 func TestCurrentKeepsNewestObservation(t *testing.T) {
 	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
-	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a", PodName: "pod-a"}
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a", Namespace: "default", Name: "pod-a"}
 	svc := &Service{
 		discovery: staticDiscovery{instance: instance},
 		retention: time.Hour,
@@ -41,9 +41,12 @@ func TestCurrentKeepsNewestObservation(t *testing.T) {
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano), Metrics: family,
 	})
-	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
+	result := handleResult(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-2 * time.Second).Format(time.RFC3339Nano),
-	})
+	}, false)
+	if result.Disposition != events.Drop || result.Err == nil {
+		t.Fatalf("Handle() = %+v", result)
+	}
 
 	current := svc.Current("model-a", 15*time.Second)
 	if len(current) != 1 || current[0].ObservedMs != now.Add(-time.Second).UnixMilli() || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {

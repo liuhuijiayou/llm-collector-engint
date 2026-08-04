@@ -17,7 +17,7 @@ func TestInstanceFromPod(t *testing.T) {
 	pod.Annotations[assignedReplicaAnnotation] = "3"
 
 	instance := instanceFromPod(pod, defaultPortEnvKey)
-	if instance == nil || instance.ModelName != "model-a" || instance.Address != "10.0.0.1:9000" || instance.Protocol != "http" || instance.PodName != "pod-a" || instance.DC != "SH" || instance.DPRank != nil {
+	if instance == nil || instance.ModelName != "model-a" || instance.Address != "10.0.0.1:9000" || instance.Protocol != "http" || instance.Namespace != "default" || instance.Name != "pod-a" || instance.NamespacedName() != "default/pod-a" || instance.DC != "SH" || instance.DPRank != nil {
 		t.Fatalf("instanceFromPod() = %+v", instance)
 	}
 	wantLabels := map[string]string{

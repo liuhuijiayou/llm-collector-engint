@@ -95,7 +95,7 @@ func (svc *Service) handle(event events.KafkaEngineMetricsEventMessage, isLeader
 	}
 	now := svc.now()
 	if observedAt.After(now) {
-		slog.Warn("clamp future engine metrics observed_at", "cluster", event.ClusterName, "pod_uid", event.PodUID, "observed_at", event.ObservedAt, "now", now)
+		slog.Warn("clamp future engine metrics observed_at", "cluster_name", event.ClusterName, "pod_uid", event.PodUID, "observed_at", event.ObservedAt, "now", now)
 		observedAt = now
 	}
 	instance, ok := svc.discovery.GetInstance(event.ClusterName, event.PodUID)
@@ -108,16 +108,18 @@ func (svc *Service) handle(event events.KafkaEngineMetricsEventMessage, isLeader
 	key := discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 
 	svc.mu.Lock()
-	if existing, exists := svc.current[key]; !exists || observedMs >= existing.ObservedMs {
-		svc.current[key] = snapshot
+	if existing, exists := svc.current[key]; exists && observedMs < existing.ObservedMs {
+		svc.mu.Unlock()
+		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("engine metrics observation is older than current snapshot: observed_ms=%d current_ms=%d", observedMs, existing.ObservedMs)}
 	}
+	svc.current[key] = snapshot
 	svc.mu.Unlock()
 
 	if !isLeader || observedMs < now.Add(-svc.retention).UnixMilli() {
 		return events.Result{Disposition: events.Ack}
 	}
 	if err := svc.store(snapshot, now); err != nil {
-		slog.Error("store engine metrics history", "model", instance.ModelName, "cluster", instance.ClusterName, "pod_uid", instance.PodUID, "observed_ms", observedMs, "error", err)
+		slog.Error("store engine metrics history", "model", instance.ModelName, "cluster_name", instance.ClusterName, "namespaced_name", instance.NamespacedName(), "observed_ms", observedMs, "error", err)
 		return events.Result{Disposition: events.Drop, Err: err}
 	}
 	return events.Result{Disposition: events.Ack}

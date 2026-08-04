@@ -179,7 +179,7 @@ func instanceFromPod(pod *corev1.Pod, portEnvKey string) *Instance {
 	if len(parts) >= 2 {
 		dc = parts[1]
 	}
-	return &Instance{ModelName: modelName, Address: address, Protocol: "http", PodName: pod.Name, PodUID: string(pod.UID), Labels: labels, DC: dc}
+	return &Instance{ModelName: modelName, Address: address, Protocol: "http", Namespace: pod.Namespace, Name: pod.Name, PodUID: string(pod.UID), Labels: labels, DC: dc}
 }
 
 func inferenceMetadata(pod *corev1.Pod) (map[string]string, error) {

@@ -20,11 +20,14 @@ type Instance struct {
 	ModelName   string
 	Address     string
 	Protocol    string
-	PodName     string
+	Namespace   string
+	Name        string
 	Labels      map[string]string
 	DC          string
 	DPRank      *int `json:"dp_rank,omitempty"`
 }
+
+func (i Instance) NamespacedName() string { return i.Namespace + "/" + i.Name }
 
 type InstanceKey struct {
 	ClusterName string
