@@ -169,7 +169,8 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 		if result.Disposition != events.Ack || result.Err != nil {
 			t.Fatalf("Handle() = %+v", result)
 		}
-		if ttl := server.TTL(dataKey("model-a", "cluster-a", "uid-a", observedMs)); ttl != retention+dataTTLGrace {
+		wantTTL := time.UnixMilli(observedMs).Add(retention + dataTTLGrace).Sub(now)
+		if ttl := server.TTL(dataKey("model-a", "cluster-a", "uid-a", observedMs)); ttl != wantTTL {
 			t.Fatalf("data TTL = %v", ttl)
 		}
 	}
@@ -211,8 +212,11 @@ func TestIndexMemberAndKeys(t *testing.T) {
 	if !ok || ref.cluster != "cluster/a" || ref.podUID != "pod-a" || ref.observedMs != 1785484800000 {
 		t.Fatalf("parseIndexMember() = %+v, %v", ref, ok)
 	}
-	if got := dataKey("model-a", "cluster-a", "pod-a", 123); got != "lucario:metrics:model-a:cluster-a:pod-a:data:123" {
+	if got := dataKey("model-a", "cluster-a", "pod-a", 123); got != "lucario:engine_metrics:{model-a}:cluster-a:pod-a:data:123" {
 		t.Fatalf("dataKey() = %q", got)
+	}
+	if got := modelIndexKey("model-a"); got != "lucario:engine_metrics:{model-a}:index" {
+		t.Fatalf("modelIndexKey() = %q", got)
 	}
 	if _, ok := parseIndexMember("invalid"); ok {
 		t.Fatal("invalid index member accepted")

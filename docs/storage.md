@@ -5,8 +5,8 @@
 仅 Leader 写 Redis 历史：
 
 ```text
-lucario:metrics:{model}:{cluster}:{pod_uid}:data:{observed_ms}
-lucario:metrics:{model}:index
+lucario:engine_metrics:{<model>}:<cluster>:<pod_uid>:data:<observed_ms>
+lucario:engine_metrics:{<model>}:index
 ```
 
 - Data 是 MsgPack String，保存 `{metrics}`，TTL 为 retention 加 5 分钟。

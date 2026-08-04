@@ -287,7 +287,8 @@ func (svc *Service) store(snapshot Snapshot, now time.Time) error {
 	indexKey := modelIndexKey(model)
 	member := fmt.Sprintf("%s/%s/%d", snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs)
 	_, err = svc.commands.TxPipelined(func(pipe goredis.Pipeliner) error {
-		pipe.Set(dataKey(model, snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs), payload, svc.retention+dataTTLGrace)
+		pipe.Set(dataKey(model, snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs), payload,
+			time.UnixMilli(observedMs).Add(svc.retention+dataTTLGrace).Sub(now))
 		pipe.ZAdd(indexKey, &goredis.Z{Score: float64(observedMs), Member: member})
 		pipe.ZRemRangeByScore(indexKey, "0", "("+strconv.FormatInt(now.Add(-svc.retention).UnixMilli(), 10))
 		pipe.Expire(indexKey, svc.retention)
@@ -337,7 +338,7 @@ func redisBytes(value interface{}) ([]byte, bool) {
 }
 
 func dataKey(model, cluster, podUID string, observedMs int64) string {
-	return fmt.Sprintf("lucario:metrics:%s:%s:%s:data:%d", model, cluster, podUID, observedMs)
+	return fmt.Sprintf("lucario:engine_metrics:{%s}:%s:%s:data:%d", model, cluster, podUID, observedMs)
 }
 
-func modelIndexKey(model string) string { return "lucario:metrics:" + model + ":index" }
+func modelIndexKey(model string) string { return "lucario:engine_metrics:{" + model + "}:index" }
