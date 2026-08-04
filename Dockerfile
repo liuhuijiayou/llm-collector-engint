@@ -1,21 +1,21 @@
 FROM registry.corp.kuaishou.com/ksbase/build/nodejs/node:v1-20260601 AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
 FROM registry.corp.kuaishou.com/ksbase/build/golang/golang:1.26-alpine-20260601 AS go-builder
 WORKDIR /src
-ARG BUILD_VERSION=dev
-ARG BUILD_COMMIT=unknown
-ARG BUILD_DATE=unknown
 COPY go.mod go.sum ./
 ENV GOPROXY=https://goproxy.corp.kuaishou.com,direct CGO_ENABLED=0
 RUN go mod download
 COPY . .
 COPY --from=web-builder /web/dist ./web/dist
-RUN go build -ldflags="-s -w \
+RUN BUILD_VERSION="$(git describe --tags --always)" && \
+    BUILD_COMMIT="$(git rev-parse --short=8 HEAD)" && \
+    BUILD_DATE="$(git show -s --format=%cI HEAD)" && \
+    go build -ldflags="-s -w \
     -X main.version=${BUILD_VERSION} \
     -X main.commit=${BUILD_COMMIT} \
     -X main.date=${BUILD_DATE}" \
