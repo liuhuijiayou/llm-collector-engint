@@ -212,7 +212,7 @@ func TestIndexMemberAndKeys(t *testing.T) {
 	if !ok || ref.cluster != "cluster/a" || ref.podUID != "pod-a" || ref.observedMs != 1785484800000 {
 		t.Fatalf("parseIndexMember() = %+v, %v", ref, ok)
 	}
-	if got := dataKey("model-a", "cluster-a", "pod-a", 123); got != "lucario:engine_metrics:{model-a}:cluster-a:pod-a:data:123" {
+	if got := dataKey("model-a", "cluster-a", "pod-a", 123); got != "lucario:engine_metrics:{model-a}:data:cluster-a:pod-a:123" {
 		t.Fatalf("dataKey() = %q", got)
 	}
 	if got := modelIndexKey("model-a"); got != "lucario:engine_metrics:{model-a}:index" {

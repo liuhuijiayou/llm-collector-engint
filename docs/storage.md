@@ -5,7 +5,7 @@
 仅 Leader 写 Redis 历史：
 
 ```text
-lucario:engine_metrics:{<model>}:<cluster>:<pod_uid>:data:<observed_ms>
+lucario:engine_metrics:{<model>}:data:<cluster>:<pod_uid>:<observed_ms>
 lucario:engine_metrics:{<model>}:index
 ```
 

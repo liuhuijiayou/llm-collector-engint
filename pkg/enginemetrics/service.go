@@ -338,7 +338,7 @@ func redisBytes(value interface{}) ([]byte, bool) {
 }
 
 func dataKey(model, cluster, podUID string, observedMs int64) string {
-	return fmt.Sprintf("lucario:engine_metrics:{%s}:%s:%s:data:%d", model, cluster, podUID, observedMs)
+	return fmt.Sprintf("lucario:engine_metrics:{%s}:data:%s:%s:%d", model, cluster, podUID, observedMs)
 }
 
 func modelIndexKey(model string) string { return "lucario:engine_metrics:{" + model + "}:index" }
