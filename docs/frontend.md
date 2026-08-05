@@ -2,7 +2,7 @@
 
 ## 当前页面
 
-前端位于 `web/`，使用 React、Vite 和 Tailwind，包含 KV Cache 与 Metrics 两个页面。Metrics 页面按模型和时间窗口分页读取历史数据，并使用原生 SVG 叠加展示各实例的 `sglang:load0`、`sglang:load1` 曲线。
+前端位于 `web/`，使用 React、Vite 和 Tailwind，包含 KV Cache 与 Metrics 两个页面。Metrics 页面按模型和时间窗口分页读取历史数据，从响应中汇总可用指标，支持多选并为每个选中指标使用原生 SVG 展示各实例曲线。
 
 ## Vite 开发
 

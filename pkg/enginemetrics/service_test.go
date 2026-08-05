@@ -26,6 +26,48 @@ func (d staticDiscovery) ListInstances(model, _ string) []discovery.Instance {
 	return []discovery.Instance{d.instance}
 }
 
+func TestMetricsWithLoad1(t *testing.T) {
+	metrics := map[string]events.MetricFamily{
+		"sglang:ttft_slo_rate": {Samples: []events.MetricSample{{Value: 1}, {Value: 3}}},
+		"sglang:tpot_slo_rate": {Samples: []events.MetricSample{{Value: 4}, {Value: 6}}},
+		"sglang:load1":         {Samples: []events.MetricSample{{Value: 7}, {Value: 9}}},
+		LucarioLoad1Metric:     {Samples: []events.MetricSample{{Value: 99}}},
+	}
+	for _, test := range []struct {
+		podName string
+		want    float64
+	}{
+		{podName: "worker-prefill-0", want: 2},
+		{podName: "worker-decode-0", want: 5},
+		{podName: "worker-0", want: 8},
+	} {
+		got := addLucarioMetrics(test.podName, metrics)
+		family := got[LucarioLoad1Metric]
+		if family.Type != "gauge" || len(family.Samples) != 1 || family.Samples[0].Value != test.want {
+			t.Errorf("addLucarioMetrics(%q) = %+v", test.podName, family)
+		}
+	}
+	if metrics[LucarioLoad1Metric].Samples[0].Value != 99 {
+		t.Fatal("addLucarioMetrics modified its input")
+	}
+
+	for name, family := range map[string]events.MetricFamily{
+		"missing":  {},
+		"empty":    {Samples: []events.MetricSample{}},
+		"NaN":      {Samples: []events.MetricSample{{Value: math.NaN()}}},
+		"infinity": {Samples: []events.MetricSample{{Value: math.Inf(1)}}},
+		"overflow": {Samples: []events.MetricSample{{Value: math.MaxFloat64}, {Value: math.MaxFloat64}}},
+	} {
+		got := addLucarioMetrics("worker-0", map[string]events.MetricFamily{
+			"sglang:load1":     family,
+			LucarioLoad1Metric: {Samples: []events.MetricSample{{Value: 99}}},
+		})
+		if _, exists := got[LucarioLoad1Metric]; exists {
+			t.Errorf("%s source retained %s", name, LucarioLoad1Metric)
+		}
+	}
+}
+
 func TestCurrentKeepsNewestObservation(t *testing.T) {
 	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)
 	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a", Namespace: "default", Name: "pod-a"}
@@ -156,7 +198,7 @@ func TestStoreRejectsNonPositiveDataTTL(t *testing.T) {
 func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	retention := 10 * time.Minute
-	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a"}
+	instance := discovery.Instance{ClusterName: "cluster-a", PodUID: "uid-a", ModelName: "model-a", Name: "worker-prefill-0"}
 	server := miniredis.RunT(t)
 	client := goredis.NewClient(&goredis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -174,6 +216,9 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 		result := handleResult(t, svc, events.KafkaEngineMetricsEventMessage{
 			ClusterName: "cluster-a", PodUID: "uid-a",
 			ObservedAt: time.UnixMilli(observedMs).Format(time.RFC3339Nano),
+			Metrics: map[string]events.MetricFamily{
+				"sglang:ttft_slo_rate": {Samples: []events.MetricSample{{Value: 1}, {Value: 3}}},
+			},
 		}, true)
 		if result.Disposition != events.Ack || result.Err != nil {
 			t.Fatalf("Handle() = %+v", result)
@@ -193,6 +238,10 @@ func TestRedisHistoryWriteTTLAndPagination(t *testing.T) {
 	}
 	if len(page.Instances) != 1 || len(page.Instances[0].Observations) != 1 || page.Instances[0].Observations[0].ObservedMs != first || page.NextCursor == "" {
 		t.Fatalf("first page = %+v", page)
+	}
+	load1 := page.Instances[0].Observations[0].Metrics[LucarioLoad1Metric]
+	if load1.Type != "gauge" || len(load1.Samples) != 1 || load1.Samples[0].Value != 2 {
+		t.Fatalf("stored %s = %+v", LucarioLoad1Metric, load1)
 	}
 	page, err = svc.History("model-a", now.Add(-3*time.Second).UnixMilli(), now.UnixMilli(), 1, page.NextCursor)
 	if err != nil {

@@ -4,7 +4,6 @@ package grpc
 import (
 	"context"
 	"math"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -55,22 +54,20 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 	for _, snapshot := range snapshots {
 		item := &pb.EngineMetricsInstance{
 			Address: snapshot.Instance.Address,
-			Load1:   load1(snapshot.Instance.Name, snapshot.Metrics),
+			Load1:   load1(snapshot.Metrics),
 		}
 		response.Instances = append(response.Instances, item)
 	}
 	return response, nil
 }
 
-func load1(podName string, metrics map[string]events.MetricFamily) *float64 {
-	metric := "sglang:load1"
-	switch {
-	case strings.Contains(podName, "prefill"):
-		metric = "sglang:ttft_slo_rate"
-	case strings.Contains(podName, "decode"):
-		metric = "sglang:tpot_slo_rate"
+func load1(metrics map[string]events.MetricFamily) *float64 {
+	samples := metrics[enginemetrics.LucarioLoad1Metric].Samples
+	if len(samples) != 1 {
+		return nil
 	}
-	return metricMean(metrics[metric])
+	value := samples[0].Value
+	return &value
 }
 
 func engineMetricsMaxAge(requestedMs int64) (time.Duration, error) {
@@ -82,23 +79,6 @@ func engineMetricsMaxAge(requestedMs int64) (time.Duration, error) {
 		return 0, status.Error(codes.InvalidArgument, "max_age_ms is too large")
 	}
 	return time.Duration(requestedMs) * time.Millisecond, nil
-}
-
-func metricMean(family events.MetricFamily) *float64 {
-	var sum float64
-	count := 0
-	for _, sample := range family.Samples {
-		if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
-			return nil
-		}
-		sum += sample.Value
-		count++
-	}
-	if count == 0 {
-		return nil
-	}
-	mean := sum / float64(count)
-	return &mean
 }
 
 func (s *Server) UnaryInterceptor(ctx context.Context, req interface{}, info *grpcgo.UnaryServerInfo, handler grpcgo.UnaryHandler) (interface{}, error) {

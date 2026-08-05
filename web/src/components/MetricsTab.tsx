@@ -48,6 +48,7 @@ export function MetricsTab() {
   const [model, setModel] = useState("");
   const [minutes, setMinutes] = useState(10);
   const [instances, setInstances] = useState<MetricHistoryInstance[]>([]);
+  const [selectedMetrics, setSelectedMetrics] = useState<string[]>([]);
   const [window, setWindow] = useState({ fromMs: 0, toMs: 0 });
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState("");
@@ -81,6 +82,7 @@ export function MetricsTab() {
         cursor = page.next_cursor ?? "";
       } while (cursor);
       setInstances([...grouped.values()]);
+      setSelectedMetrics([]);
       setWindow({ fromMs, toMs });
 	} catch (err) {
 		if (controller.signal.aborted) return;
@@ -90,15 +92,26 @@ export function MetricsTab() {
 	}
   }
 
-  const load0 = metricSeries(instances, "sglang:load0");
-  const load1 = metricSeries(instances, "sglang:load1");
+  const metricNames = [...new Set(instances.flatMap((instance) => instance.observations.flatMap((observation) => Object.keys(observation.metrics))))].sort();
   return <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
     <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-      <div><p className="text-xs font-semibold tracking-wide text-blue-700">ENGINE METRICS</p><h2 className="mt-1 text-xl font-semibold">Model instance trends</h2><p className="mt-2 text-sm text-slate-500">Compare load0 and load1 for every instance in a recent time window.</p></div>
+      <div><p className="text-xs font-semibold tracking-wide text-blue-700">ENGINE METRICS</p><h2 className="mt-1 text-xl font-semibold">Model instance trends</h2><p className="mt-2 text-sm text-slate-500">Compare selected metrics for every instance in a recent time window.</p></div>
       <div className="flex flex-wrap gap-2"><input value={model} onChange={(event) => setModel(event.target.value)} onKeyDown={(event) => event.key === "Enter" && load()} placeholder="model name" className="w-48 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100" /><select value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"><option value={10}>Last 10 minutes</option><option value={30}>Last 30 minutes</option><option value={60}>Last 60 minutes</option></select><button onClick={load} disabled={loading} className="rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50">{loading ? "Loading…" : "Load"}</button></div>
     </div>
     {error && <p className="mt-4 text-sm text-rose-600">{error}</p>}
     <div className="mt-5 flex items-center justify-between border-y border-slate-100 py-3 text-sm"><span className="text-slate-500">Instances with history</span><span className="font-semibold tabular-nums text-slate-700">{instances.length}</span></div>
-    <div className="mt-5 grid gap-5">{window.toMs > 0 ? <><TrendChart title="sglang:load0" series={load0} {...window} /><TrendChart title="sglang:load1" series={load1} {...window} /></> : <div className="rounded-lg border border-dashed border-slate-300 p-6 text-sm text-slate-500">Choose a model to load recent metrics.</div>}</div>
+    {window.toMs > 0 && <fieldset className="mt-5 rounded-lg border border-slate-200 p-4">
+      <legend className="px-1 text-sm font-medium text-slate-700">Metrics</legend>
+      {metricNames.length > 0 ? <div className="flex max-h-40 flex-wrap gap-x-5 gap-y-2 overflow-y-auto">{metricNames.map((metric) => <label key={metric} className="flex items-center gap-2 text-sm text-slate-600">
+        <input type="checkbox" checked={selectedMetrics.includes(metric)} onChange={(event) => setSelectedMetrics((selected) => event.target.checked ? [...selected, metric] : selected.filter((item) => item !== metric))} />
+        {metric}
+      </label>)}</div> : <p className="text-sm text-slate-500">No metrics are available in this window.</p>}
+    </fieldset>}
+    <div className="mt-5 grid gap-5">{window.toMs === 0
+      ? <div className="rounded-lg border border-dashed border-slate-300 p-6 text-sm text-slate-500">Choose a model to load recent metrics.</div>
+      : selectedMetrics.length === 0
+        ? <div className="rounded-lg border border-dashed border-slate-300 p-6 text-sm text-slate-500">Select one or more metrics to display.</div>
+        : selectedMetrics.map((metric) => <TrendChart key={metric} title={metric} series={metricSeries(instances, metric)} {...window} />)}
+    </div>
   </section>;
 }

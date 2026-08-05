@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 const dataTTLGrace = 5 * time.Minute
 const currentCleanupInterval = 5 * time.Minute
+const LucarioLoad1Metric = "lucario:load1"
 
 type Snapshot struct {
 	Instance   discovery.Instance
@@ -97,7 +99,7 @@ func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader b
 	}
 
 	observedMs := observedAt.UnixMilli()
-	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: msg.Metrics}
+	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: addLucarioMetrics(instance.Name, msg.Metrics)}
 	key := discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 
 	svc.mu.Lock()
@@ -116,6 +118,51 @@ func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader b
 		return events.Result{Disposition: events.Drop, Err: err}
 	}
 	return events.Result{Disposition: events.Ack}
+}
+
+func addLucarioMetrics(podName string, metrics map[string]events.MetricFamily) map[string]events.MetricFamily {
+	source := "sglang:load1"
+	switch {
+	case strings.Contains(podName, "prefill"):
+		source = "sglang:ttft_slo_rate"
+	case strings.Contains(podName, "decode"):
+		source = "sglang:tpot_slo_rate"
+	}
+
+	mean := metricMean(metrics[source])
+	_, exists := metrics[LucarioLoad1Metric]
+	if mean == nil && !exists {
+		return metrics
+	}
+
+	result := make(map[string]events.MetricFamily, len(metrics)+1)
+	for name, family := range metrics {
+		if name != LucarioLoad1Metric {
+			result[name] = family
+		}
+	}
+	if mean != nil {
+		result[LucarioLoad1Metric] = events.MetricFamily{Type: "gauge", Samples: []events.MetricSample{{Value: *mean}}}
+	}
+	return result
+}
+
+func metricMean(family events.MetricFamily) *float64 {
+	var sum float64
+	for _, sample := range family.Samples {
+		if math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
+			return nil
+		}
+		sum += sample.Value
+	}
+	if len(family.Samples) == 0 {
+		return nil
+	}
+	mean := sum / float64(len(family.Samples))
+	if math.IsNaN(mean) || math.IsInf(mean, 0) {
+		return nil
+	}
+	return &mean
 }
 
 func (svc *Service) runCleanup(ctx context.Context) {
