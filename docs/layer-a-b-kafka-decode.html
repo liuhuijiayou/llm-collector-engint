@@ -347,7 +347,7 @@ Sequence  = LayerA.Sequence</code></pre>
               <tr><td>Layer A 身份校验</td><td>cluster/pod 只出现一个、KV 无 InstanceName、Metrics 无 cluster/pod。</td><td>不可重试 Drop，可推进 Kafka offset。</td></tr>
               <tr><td>Layer A payload 校验</td><td>payload 为空。</td><td>不可重试 Drop，可推进 Kafka offset。</td></tr>
               <tr><td>Layer B batch 解码</td><td>数组长度错误、字段类型错误、未知 tag。</td><td>KV handler 返回 Drop，可推进 Kafka offset。</td></tr>
-              <tr><td>后续业务处理</td><td>Redis 临时失败或失租。</td><td>Retry，不推进 Kafka offset。</td></tr>
+              <tr><td>后续业务处理</td><td>临时内存错误或失租。</td><td>Retry，不推进 Kafka offset；周期 Redis 快照失败只告警。</td></tr>
             </tbody>
           </table>
         </div>

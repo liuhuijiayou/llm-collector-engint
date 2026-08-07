@@ -2,27 +2,35 @@ package kvcache
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
 )
 
-func BenchmarkApplyBatch(b *testing.B) {
+func BenchmarkApplyBatchDirect(b *testing.B) {
 	for _, hashCount := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("Hashes_%d", hashCount), func(b *testing.B) {
 			cache := NewCache()
 			cache.now = func() time.Time { return time.Unix(1, 0) }
-			worker := WorkerKey{InstanceName: "benchmark-engine", AttnDPRank: 0}
+			worker := WorkerKey{PodIP: "benchmark-engine", RankID: 0}
 			batch := benchmarkStoredBatch(hashCount)
-			if _, err := cache.ApplyBatch(testModelName, worker, batch); err != nil {
+			model := cache.getOrCreateModel(testModelKey)
+			state := model.getOrCreateWorker(worker)
+			state.mu.Lock()
+			if err := cache.applyBatchDirectLocked(worker, batch, state); err != nil {
 				b.Fatal(err)
 			}
+			state.mu.Unlock()
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if _, err := cache.ApplyBatch(testModelName, worker, batch); err != nil {
+				state.mu.Lock()
+				err := cache.applyBatchDirectLocked(worker, batch, state)
+				state.mu.Unlock()
+				if err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -31,76 +39,68 @@ func BenchmarkApplyBatch(b *testing.B) {
 	}
 }
 
-func BenchmarkStageBatch(b *testing.B) {
+func BenchmarkApplyBatchDirectParallelWorkers(b *testing.B) {
 	for _, hashCount := range []int{1, 8, 64} {
 		b.Run(fmt.Sprintf("Hashes_%d", hashCount), func(b *testing.B) {
 			cache := NewCache()
 			cache.now = func() time.Time { return time.Unix(1, 0) }
-			worker := WorkerKey{InstanceName: "benchmark-engine", AttnDPRank: 0}
-			batch := benchmarkStoredBatch(hashCount)
-			if _, err := cache.ApplyBatch(testModelName, worker, batch); err != nil {
-				b.Fatal(err)
-			}
+			model := cache.getOrCreateModel(testModelKey)
+			var workerSequence atomic.Int64
 
 			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if _, err := cache.StageBatch(testModelName, worker, batch); err != nil {
-					b.Fatal(err)
+			b.RunParallel(func(parallel *testing.PB) {
+				index := workerSequence.Add(1)
+				worker := WorkerKey{PodIP: fmt.Sprintf("benchmark-engine-%d", index), RankID: int(index)}
+				state := model.getOrCreateWorker(worker)
+				batch := benchmarkStoredBatch(hashCount)
+				for hashIndex := range batch.Events[0].Hashes {
+					batch.Events[0].Hashes[hashIndex] += index * 1_000_000
 				}
-			}
-			b.ReportMetric(float64(hashCount), "hashes/op")
-		})
-	}
-}
-
-func BenchmarkMatchPrefix(b *testing.B) {
-	for _, nodeCount := range []int{1_000, 100_000} {
-		cache, hashes := benchmarkCache(b, nodeCount)
-		for _, prefixLength := range []int{8, 128} {
-			if prefixLength > len(hashes) {
-				continue
-			}
-			query := hashes[:prefixLength]
-			b.Run(fmt.Sprintf("Nodes_%d/Prefix_%d/Hit", nodeCount, prefixLength), func(b *testing.B) {
-				b.ReportAllocs()
-				b.ResetTimer()
-				for b.Loop() {
-					result := cache.MatchPrefix(testModelName, query)
-					if len(result.Matches) != 1 || result.Matches[0].MatchedBlocks != prefixLength {
-						b.Fatal("unexpected prefix match")
+				for parallel.Next() {
+					state.mu.Lock()
+					err := cache.applyBatchDirectLocked(worker, batch, state)
+					state.mu.Unlock()
+					if err != nil {
+						b.Fatal(err)
 					}
 				}
 			})
-		}
-
-		miss := []PrefixHash{PrefixHash(nodeCount + 1)}
-		b.Run(fmt.Sprintf("Nodes_%d/Miss", nodeCount), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				if result := cache.MatchPrefix(testModelName, miss); len(result.Matches) != 0 {
-					b.Fatal("unexpected prefix match")
-				}
-			}
 		})
 	}
 }
 
-func BenchmarkMatchPrefixParallel(b *testing.B) {
-	cache, hashes := benchmarkCache(b, 100_000)
-	query := hashes[:128]
+func BenchmarkApplyBatchDirect2000Workers(b *testing.B) {
+	const workerCount = 2000
+	cache := NewCache()
+	cache.now = func() time.Time { return time.Unix(1, 0) }
+	model := cache.getOrCreateModel(testModelKey)
+	workers := make([]WorkerKey, workerCount)
+	states := make([]*WorkerState, workerCount)
+	batches := make([]kvevent.KVEventBatch, workerCount)
+	for index := range workerCount {
+		workers[index] = WorkerKey{PodIP: fmt.Sprintf("benchmark-engine-%d", index), RankID: index}
+		states[index] = model.getOrCreateWorker(workers[index])
+		batches[index] = benchmarkStoredBatch(8)
+		for hashIndex := range batches[index].Events[0].Hashes {
+			batches[index].Events[0].Hashes[hashIndex] += int64(index) * 1_000_000
+		}
+	}
+	var sequence atomic.Uint64
 	b.ReportAllocs()
 	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			result := cache.MatchPrefix(testModelName, query)
-			if len(result.Matches) != 1 || result.Matches[0].MatchedBlocks != len(query) {
-				b.Error("unexpected prefix match")
-				return
+	b.RunParallel(func(parallel *testing.PB) {
+		for parallel.Next() {
+			index := int(sequence.Add(1)-1) % workerCount
+			state := states[index]
+			state.mu.Lock()
+			err := cache.applyBatchDirectLocked(workers[index], batches[index], state)
+			state.mu.Unlock()
+			if err != nil {
+				b.Fatal(err)
 			}
 		}
 	})
+	b.ReportMetric(workerCount, "workers")
 }
 
 func benchmarkStoredBatch(hashCount int) kvevent.KVEventBatch {
@@ -111,35 +111,4 @@ func benchmarkStoredBatch(hashCount int) kvevent.KVEventBatch {
 	return kvevent.KVEventBatch{Events: []kvevent.KVEvent{{
 		Kind: kvevent.KindBlockStored, Hashes: hashes, TokenIDs: []uint32{1}, BlockSize: 16, Medium: "GPU",
 	}}}
-}
-
-func benchmarkCache(b *testing.B, nodeCount int) (*Cache, []PrefixHash) {
-	b.Helper()
-	worker := WorkerKey{InstanceName: "benchmark-engine", AttnDPRank: 0}
-	placementKey := PlacementKey{Worker: worker, Medium: "GPU"}
-	nodes := make(map[PrefixHash]*PrefixNode, nodeCount)
-	workerHashes := map[WorkerKey]map[PrefixHash]struct{}{worker: make(map[PrefixHash]struct{}, nodeCount)}
-	hashes := make([]PrefixHash, nodeCount)
-	for index := range nodeCount {
-		hash := PrefixHash(index + 1)
-		hashes[index] = hash
-		var parent *PrefixHash
-		if index > 0 {
-			value := PrefixHash(index)
-			parent = &value
-		}
-		nodes[hash] = &PrefixNode{
-			Hash:       hash,
-			ParentHash: parent,
-			Placements: map[PlacementKey]Placement{
-				placementKey: {Key: placementKey, UpdatedAt: time.Unix(1, 0)},
-			},
-		}
-		workerHashes[worker][hash] = struct{}{}
-	}
-	cache := NewCache()
-	if err := cache.Restore(testModelName, nodes, workerHashes); err != nil {
-		b.Fatal(err)
-	}
-	return cache, hashes
 }

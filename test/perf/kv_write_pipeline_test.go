@@ -2,24 +2,20 @@ package perf_test
 
 import (
 	"fmt"
-	"strconv"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvsink"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/go-redis/redis/v7"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
 const (
 	benchmarkModel    = "benchmark-model"
 	benchmarkInstance = "benchmark-engine"
-	benchmarkPrefix   = "benchmark-pipeline-"
+	benchmarkCluster  = "benchmark-cluster"
+	benchmarkPodUID   = "benchmark-pod-uid"
 )
 
 type pipelineScenario struct {
@@ -27,20 +23,11 @@ type pipelineScenario struct {
 	hashesPerEvent int
 }
 
-type countingSink struct {
-	flushes atomic.Int64
-}
-
-func (s *countingSink) Flush(kvcache.StagedDelta) error {
-	s.flushes.Add(1)
-	return nil
-}
-
 type pipelineFixture struct {
-	service    *kvcache.Service
-	flushCount func() int64
-	client     *redis.Client
+	service *kvcache.Service
 }
+
+// ── 原有 BenchmarkKVWritePipeline ──────────────────────────────────────────────
 
 func BenchmarkKVWritePipeline(b *testing.B) {
 	scenarios := []pipelineScenario{
@@ -53,26 +40,23 @@ func BenchmarkKVWritePipeline(b *testing.B) {
 		{events: 1_000, hashesPerEvent: 1},
 	}
 
-	for _, sinkKind := range []string{"NoopSink", "MiniRedis"} {
-		for _, scenario := range scenarios {
-			name := fmt.Sprintf("%s/Events_%d/HashesPerEvent_%d", sinkKind, scenario.events, scenario.hashesPerEvent)
-			b.Run(name, func(b *testing.B) {
-				benchmarkKVWriteScenario(b, sinkKind, scenario)
-			})
-		}
+	for _, scenario := range scenarios {
+		name := fmt.Sprintf("Events_%d/HashesPerEvent_%d", scenario.events, scenario.hashesPerEvent)
+		b.Run(name, func(b *testing.B) {
+			benchmarkKVWriteScenario(b, scenario)
+		})
 	}
 
 	b.Run("Duplicate", benchmarkKVWriteDuplicate)
 }
 
-func benchmarkKVWriteScenario(b *testing.B, sinkKind string, scenario pipelineScenario) {
+func benchmarkKVWriteScenario(b *testing.B, scenario pipelineScenario) {
 	b.StopTimer()
 	payload := benchmarkStorePayload(b, scenario.events, scenario.hashesPerEvent)
-	fixture := newPipelineFixture(b, sinkKind)
+	fixture := newPipelineFixture()
 	sequence := initializePipeline(b, fixture.service, payload)
-	flushesBefore := fixture.flushCount()
 	message := events.KafkaKVEventMessage{
-		ModelName: benchmarkModel, InstanceName: benchmarkInstance, Payload: payload,
+		ClusterName: benchmarkCluster, PodUID: benchmarkPodUID, InstanceName: benchmarkInstance, Payload: payload,
 	}
 	totalHashes := scenario.events * scenario.hashesPerEvent
 	b.ReportAllocs()
@@ -96,20 +80,16 @@ func benchmarkKVWriteScenario(b *testing.B, sinkKind string, scenario pipelineSc
 		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
 	}
 	assertPipelineState(b, fixture, scenario.hashesPerEvent, sequence)
-	if got := fixture.flushCount() - flushesBefore; got != int64(b.N) {
-		b.Fatalf("timed flushes=%d, want %d", got, b.N)
-	}
 }
 
 func benchmarkKVWriteDuplicate(b *testing.B) {
 	b.StopTimer()
 	const hashesPerEvent = 64
 	payload := benchmarkStorePayload(b, 1, hashesPerEvent)
-	fixture := newPipelineFixture(b, "NoopSink")
+	fixture := newPipelineFixture()
 	sequence := initializePipeline(b, fixture.service, payload)
-	flushesBefore := fixture.flushCount()
 	message := events.KafkaKVEventMessage{
-		ModelName: benchmarkModel, InstanceName: benchmarkInstance,
+		ClusterName: benchmarkCluster, PodUID: benchmarkPodUID, InstanceName: benchmarkInstance,
 		Sequence: sequence, Payload: payload,
 	}
 	b.ReportAllocs()
@@ -129,43 +109,434 @@ func benchmarkKVWriteDuplicate(b *testing.B) {
 		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
 	}
 	assertPipelineState(b, fixture, hashesPerEvent, sequence)
-	if got := fixture.flushCount() - flushesBefore; got != 0 {
-		b.Fatalf("duplicate path flushed %d times, want 0", got)
+}
+
+// ── BenchmarkKVWritePipeline4000Mixed（多消息全链路，每条消息 4000 events）────────
+
+// pipeline4000Payloads 持有全链路场景的预编码 payload。
+// 每条 Kafka 消息包含恰好 4000 个业务事件，分 5 条消息 + 1 条 AllBlocksCleared。
+//
+// 事件规划（共 20000 个业务事件）：
+//
+//	seq=1: AllBlocksCleared
+//	seq=2: 4000 BlockStored 根块（hash 1..4000，parent=nil）
+//	seq=3: 3600 BlockStored（hash 4001..7600）+ 400 BlockRemoved（hash 1..400）  = 4000 events
+//	seq=4: 3600 BlockStored（hash 7601..11200）+ 400 BlockRemoved（hash 401..800） = 4000 events
+//	seq=5: 3600 BlockStored（hash 11201..14800）+ 400 BlockRemoved（hash 801..1200）= 4000 events
+//	seq=6: 4000 BlockStored（hash 14801..18800）                                   = 4000 events
+//
+// 最终留存 = 18800 写入 - 1200 删除 = 17600 hash
+type pipeline4000Payloads struct {
+	clearPayload []byte
+	batch2       []byte // 4000 roots
+	batch3       []byte // 3600 stored + 400 removed
+	batch4       []byte // 3600 stored + 400 removed
+	batch5       []byte // 3600 stored + 400 removed
+	batch6       []byte // 4000 stored
+	wantNodes    int    // 最终预期留存的 hash 数
+}
+
+// BenchmarkKVWritePipeline4000Mixed 测量「完整多消息写入链路」的吞吐。
+// 每轮迭代处理 1 条 AllBlocksCleared + 5 条各含 4000 events 的消息（共 20000 events）。
+// b.Loop() 内重建 fixture 保证每轮都经历完整的 Clear→Write→Remove 路径。
+func BenchmarkKVWritePipeline4000Mixed(b *testing.B) {
+	b.StopTimer()
+	payloads := buildPipeline4000Payloads(b)
+	// 预热
+	fixture := newPipelineFixture()
+	runPipeline4000(b, fixture.service, payloads, 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := range b.N {
+		b.StopTimer()
+		fixture = newPipelineFixture()
+		b.StartTimer()
+		runPipeline4000(b, fixture.service, payloads, uint64(i)*6)
+	}
+
+	b.StopTimer()
+	elapsed := b.Elapsed()
+	b.ReportMetric(20000, "events/iter")
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "iters/s")
+	}
+	assertPipeline4000State(b, fixture, payloads)
+}
+
+func runPipeline4000(b *testing.B, svc *kvcache.Service, p *pipeline4000Payloads, seqBase uint64) {
+	b.Helper()
+	send := func(payload []byte, seq uint64) {
+		msg := events.KafkaKVEventMessage{
+			ClusterName:  benchmarkCluster,
+			PodUID:       benchmarkPodUID,
+			InstanceName: benchmarkInstance,
+			Sequence:     seqBase + seq,
+			Payload:      payload,
+		}
+		if r := svc.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle seq=%d disposition=%v err=%v", seqBase+seq, r.Disposition, r.Err)
+		}
+	}
+	send(p.clearPayload, 1)
+	send(p.batch2, 2)
+	send(p.batch3, 3)
+	send(p.batch4, 4)
+	send(p.batch5, 5)
+	send(p.batch6, 6)
+}
+
+func buildPipeline4000Payloads(b *testing.B) *pipeline4000Payloads {
+	b.Helper()
+	enc := func(wireEvents []interface{}) []byte {
+		p, err := msgpack.Marshal([]interface{}{float64(1), wireEvents, 0})
+		if err != nil {
+			b.Fatalf("encode payload: %v", err)
+		}
+		return p
+	}
+	stored := func(hash int64, parent interface{}) []interface{} {
+		return []interface{}{"BlockStored", []int64{hash}, parent, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	removed := func(hash int64) []interface{} {
+		return []interface{}{"BlockRemoved", []int64{hash}, "GPU"}
+	}
+
+	// seq=1: AllBlocksCleared
+	clearPayload := enc([]interface{}{[]interface{}{"AllBlocksCleared"}})
+
+	// seq=2: 4000 根块，hash 1..4000
+	b2 := make([]interface{}, 4000)
+	for i := range 4000 {
+		b2[i] = stored(int64(i+1), nil)
+	}
+
+	// seq=3: 3600 stored（hash 4001..7600）+ 400 removed（hash 1..400）
+	b3 := make([]interface{}, 4000)
+	for i := range 3600 {
+		b3[i] = stored(int64(4001+i), int64(i%4000+1)) // parent 指向 batch2 根块
+	}
+	for i := range 400 {
+		b3[3600+i] = removed(int64(i + 1))
+	}
+
+	// seq=4: 3600 stored（hash 7601..11200）+ 400 removed（hash 401..800）
+	b4 := make([]interface{}, 4000)
+	for i := range 3600 {
+		b4[i] = stored(int64(7601+i), int64((i+3600)%4000+1))
+	}
+	for i := range 400 {
+		b4[3600+i] = removed(int64(401 + i))
+	}
+
+	// seq=5: 3600 stored（hash 11201..14800）+ 400 removed（hash 801..1200）
+	b5 := make([]interface{}, 4000)
+	for i := range 3600 {
+		b5[i] = stored(int64(11201+i), int64((i+7200)%4000+1))
+	}
+	for i := range 400 {
+		b5[3600+i] = removed(int64(801 + i))
+	}
+
+	// seq=6: 4000 stored（hash 14801..18800）
+	b6 := make([]interface{}, 4000)
+	for i := range 4000 {
+		b6[i] = stored(int64(14801+i), int64(i%4000+1))
+	}
+
+	// 写入: 4000 + 3600 + 3600 + 3600 + 4000 = 18800
+	// 删除: 400 + 400 + 400 = 1200（hash 1..1200 从 batch2 中删除）
+	// 留存: 18800 - 1200 = 17600
+	return &pipeline4000Payloads{
+		clearPayload: clearPayload,
+		batch2:       enc(b2),
+		batch3:       enc(b3),
+		batch4:       enc(b4),
+		batch5:       enc(b5),
+		batch6:       enc(b6),
+		wantNodes:    17600,
 	}
 }
 
-func newPipelineFixture(b *testing.B, sinkKind string) pipelineFixture {
+func assertPipeline4000State(b *testing.B, fixture pipelineFixture, p *pipeline4000Payloads) {
 	b.Helper()
-	service := kvcache.New(nil)
-	switch sinkKind {
-	case "NoopSink":
-		sink := &countingSink{}
-		service.SetSink(sink)
-		return pipelineFixture{service: service, flushCount: sink.flushes.Load}
-	case "MiniRedis":
-		server := miniredis.RunT(b)
-		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-		b.Cleanup(func() { _ = client.Close() })
-		metrics := kvsink.NewMetrics()
-		sink, err := kvsink.New(client, kvsink.Config{
-			Prefix: benchmarkPrefix, Shards: 8, MaxRetry: 1,
-			RetryBackoff: time.Microsecond, CursorTTL: time.Hour,
-		}, metrics)
-		if err != nil {
-			b.Fatal(err)
-		}
-		service.SetSink(sink)
-		return pipelineFixture{
-			service: service,
-			flushCount: func() int64 {
-				return metrics.Snapshot().FlushTotal
-			},
-			client: client,
-		}
-	default:
-		b.Fatalf("unknown sink kind %q", sinkKind)
-		return pipelineFixture{}
+	key := cursor.Key{ModelName: benchmarkModel, PodIP: benchmarkInstance, RankID: 0}
+	snap := fixture.service.Cursors().Snapshot(key)
+	if snap.State != cursor.StateHealthy {
+		b.Fatalf("cursor state=%v, want Healthy", snap.State)
 	}
+	nodes, workerHashes := fixture.service.Cache().Snapshot(benchmarkModel)
+	if got := len(nodes); got != p.wantNodes {
+		b.Fatalf("cache nodes=%d, want %d", got, p.wantNodes)
+	}
+	worker := kvcache.WorkerKey{PodIP: benchmarkInstance, RankID: 0}
+	if got := len(workerHashes[worker]); got != p.wantNodes {
+		b.Fatalf("worker reverse index=%d, want %d", got, p.wantNodes)
+	}
+}
+
+// ── BenchmarkHandleMessage4000（单消息独立计时）────────────────────────────────
+//
+// ns/op = 处理一条含 4000 events 的 Kafka 消息的端到端耗时（性能上限参考值）。
+// b.Loop() 内每次迭代只调用一次 Service.Handle()，不重建 fixture，
+// 测量的是「缓存已有数据、消息幂等刷新」的稳态路径。
+
+// BenchmarkHandleMessage4000 运行 4 个子测试，每个子测试对应一种 4000-event 消息类型。
+func BenchmarkHandleMessage4000(b *testing.B) {
+	b.Run("RootBlocks", benchmarkHandle4000RootBlocks)
+	b.Run("LinearChain", benchmarkHandle4000LinearChain)
+	b.Run("FanOutChain", benchmarkHandle4000FanOutChain)
+	b.Run("Mixed", benchmarkHandle4000Mixed)
+}
+
+// benchmarkHandle4000RootBlocks 测量 4000 个独立根块（parent=nil）的写入耗时。
+// 每块互不依赖，代表最简单的写入路径。
+func benchmarkHandle4000RootBlocks(b *testing.B) {
+	b.StopTimer()
+	// 构造 4000 个根块 payload（hash 1..4000，parent=nil）
+	payload := build4000RootPayload(b, 1)
+	fixture := newPipelineFixture()
+	// 初始化：AllBlocksCleared + 首次写入（建立 cursor 基线和热 cache）
+	sequence := initializePipeline(b, fixture.service, payload)
+	msg := events.KafkaKVEventMessage{
+		ClusterName:  benchmarkCluster,
+		PodUID:       benchmarkPodUID,
+		InstanceName: benchmarkInstance,
+		Payload:      payload,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.StartTimer()
+
+	for b.Loop() {
+		sequence++
+		msg.Sequence = sequence
+		if r := fixture.service.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle disposition=%v err=%v", r.Disposition, r.Err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(4000, "events/op")
+	elapsed := b.Elapsed()
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
+	}
+	assertHandle4000Cursor(b, fixture, sequence)
+}
+
+// benchmarkHandle4000LinearChain 测量 4000 个块构成线性 parent 链的写入耗时。
+// hash_1(root) → hash_2 → hash_3 → ... → hash_4000，代表深度依赖场景。
+func benchmarkHandle4000LinearChain(b *testing.B) {
+	b.StopTimer()
+	payload := build4000LinearChainPayload(b)
+	fixture := newPipelineFixture()
+	sequence := initializePipeline(b, fixture.service, payload)
+	msg := events.KafkaKVEventMessage{
+		ClusterName:  benchmarkCluster,
+		PodUID:       benchmarkPodUID,
+		InstanceName: benchmarkInstance,
+		Payload:      payload,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.StartTimer()
+
+	for b.Loop() {
+		sequence++
+		msg.Sequence = sequence
+		if r := fixture.service.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle disposition=%v err=%v", r.Disposition, r.Err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(4000, "events/op")
+	elapsed := b.Elapsed()
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
+	}
+	assertHandle4000Cursor(b, fixture, sequence)
+}
+
+// benchmarkHandle4000FanOutChain 测量 100 个根块 + 3900 个子块的扇出写入耗时。
+// 多个子块共享同一个根块作为 parent，模拟 LLM 多请求复用相同 KV 前缀的场景。
+func benchmarkHandle4000FanOutChain(b *testing.B) {
+	b.StopTimer()
+	payload := build4000FanOutPayload(b)
+	fixture := newPipelineFixture()
+	sequence := initializePipeline(b, fixture.service, payload)
+	msg := events.KafkaKVEventMessage{
+		ClusterName:  benchmarkCluster,
+		PodUID:       benchmarkPodUID,
+		InstanceName: benchmarkInstance,
+		Payload:      payload,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.StartTimer()
+
+	for b.Loop() {
+		sequence++
+		msg.Sequence = sequence
+		if r := fixture.service.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle disposition=%v err=%v", r.Disposition, r.Err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(4000, "events/op")
+	elapsed := b.Elapsed()
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
+	}
+	assertHandle4000Cursor(b, fixture, sequence)
+}
+
+// benchmarkHandle4000Mixed 测量 3600 BlockStored + 400 BlockRemoved 混合消息的耗时。
+// 种子阶段先写入 4000 根块；Loop 消息中删除 hash 3601..4000（首轮真实删除，后续为 noop），
+// 并刷新 hash 1..3600（幂等写入），代表驱逐 + 复用的混合场景。
+func benchmarkHandle4000Mixed(b *testing.B) {
+	b.StopTimer()
+
+	// 种子：4000 根块（hash 1..4000）
+	seedPayload := build4000RootPayload(b, 1)
+	fixture := newPipelineFixture()
+	sequence := initializePipeline(b, fixture.service, seedPayload)
+
+	// 循环消息：3600 BlockStored（hash 1..3600，刷新已有块）+ 400 BlockRemoved（hash 3601..4000）
+	loopPayload := build4000MixedPayload(b)
+	msg := events.KafkaKVEventMessage{
+		ClusterName:  benchmarkCluster,
+		PodUID:       benchmarkPodUID,
+		InstanceName: benchmarkInstance,
+		Payload:      loopPayload,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.StartTimer()
+
+	for b.Loop() {
+		sequence++
+		msg.Sequence = sequence
+		if r := fixture.service.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle disposition=%v err=%v", r.Disposition, r.Err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(4000, "events/op")
+	elapsed := b.Elapsed()
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
+	}
+	assertHandle4000Cursor(b, fixture, sequence)
+}
+
+// ── Payload 构造 helpers ─────────────────────────────────────────────────────
+
+// build4000RootPayload 构造 4000 个独立根块的 msgpack payload。
+// hashBase 决定 hash 起始值（hash = hashBase..hashBase+3999），避免跨子测试冲突。
+func build4000RootPayload(b *testing.B, hashBase int64) []byte {
+	b.Helper()
+	wireEvents := make([]interface{}, 4000)
+	for i := range 4000 {
+		hash := hashBase + int64(i)
+		wireEvents[i] = []interface{}{"BlockStored", []int64{hash}, nil, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	p, err := msgpack.Marshal([]interface{}{float64(1), wireEvents, 0})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return p
+}
+
+// build4000LinearChainPayload 构造 4000 个块的线性 parent 链 payload。
+// hash_1(parent=nil) → hash_2(parent=1) → ... → hash_4000(parent=3999)
+func build4000LinearChainPayload(b *testing.B) []byte {
+	b.Helper()
+	wireEvents := make([]interface{}, 4000)
+	for i := range 4000 {
+		hash := int64(i + 1)
+		var parent interface{}
+		if i > 0 {
+			p := int64(i) // parent = 前一个 hash
+			parent = p
+		}
+		wireEvents[i] = []interface{}{"BlockStored", []int64{hash}, parent, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	p, err := msgpack.Marshal([]interface{}{float64(1), wireEvents, 0})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return p
+}
+
+// build4000FanOutPayload 构造扇出 parent 链 payload。
+// 100 个根块（hash 1..100）+ 3900 个子块（每 39 个子块共享一个根作为 parent）。
+func build4000FanOutPayload(b *testing.B) []byte {
+	b.Helper()
+	const rootCount = 100
+	wireEvents := make([]interface{}, 4000)
+	// 100 个根块
+	for i := range rootCount {
+		wireEvents[i] = []interface{}{"BlockStored", []int64{int64(i + 1)}, nil, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	// 3900 个子块，parent 循环使用 100 个根块
+	for i := range 3900 {
+		hash := int64(rootCount + i + 1)
+		parent := int64(i%rootCount + 1)
+		wireEvents[rootCount+i] = []interface{}{"BlockStored", []int64{hash}, parent, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	p, err := msgpack.Marshal([]interface{}{float64(1), wireEvents, 0})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return p
+}
+
+// build4000MixedPayload 构造 3600 BlockStored + 400 BlockRemoved 的混合 payload。
+// Store: hash 1..3600（刷新，parent=nil）
+// Remove: hash 3601..4000（删除种子阶段写入的尾部块）
+func build4000MixedPayload(b *testing.B) []byte {
+	b.Helper()
+	wireEvents := make([]interface{}, 4000)
+	for i := range 3600 {
+		hash := int64(i + 1)
+		wireEvents[i] = []interface{}{"BlockStored", []int64{hash}, nil, []uint32{1, 2, 3, 4}, 16, nil, "GPU"}
+	}
+	for i := range 400 {
+		hash := int64(3601 + i)
+		wireEvents[3600+i] = []interface{}{"BlockRemoved", []int64{hash}, "GPU"}
+	}
+	p, err := msgpack.Marshal([]interface{}{float64(1), wireEvents, 0})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return p
+}
+
+// assertHandle4000Cursor 验证 cursor 处于 Healthy 状态。
+func assertHandle4000Cursor(b *testing.B, fixture pipelineFixture, lastSeq uint64) {
+	b.Helper()
+	key := cursor.Key{ModelName: benchmarkModel, PodIP: benchmarkInstance, RankID: 0}
+	snap := fixture.service.Cursors().Snapshot(key)
+	if snap.State != cursor.StateHealthy || snap.LastSequence != lastSeq {
+		b.Fatalf("cursor=%+v, want Healthy|seq=%d", snap, lastSeq)
+	}
+}
+
+// ── 公共 helpers ─────────────────────────────────────────────────────────────
+
+func newPipelineFixture() pipelineFixture {
+	return pipelineFixture{service: kvcache.NewWithLookup(benchmarkLookup{})}
+}
+
+// benchmarkLookup 是 InstanceLookup 的固定桩，把基准测试的 (cluster, pod) 映射到 benchmarkModel。
+type benchmarkLookup struct{}
+
+func (benchmarkLookup) GetInstance(string, string) (discovery.Instance, bool) {
+	return discovery.Instance{ModelName: benchmarkModel, ClusterName: benchmarkCluster, PodUID: benchmarkPodUID}, true
 }
 
 func initializePipeline(b *testing.B, service *kvcache.Service, storePayload []byte) uint64 {
@@ -177,14 +548,14 @@ func initializePipeline(b *testing.B, service *kvcache.Service, storePayload []b
 		b.Fatal(err)
 	}
 	clear := events.KafkaKVEventMessage{
-		ModelName: benchmarkModel, InstanceName: benchmarkInstance,
+		ClusterName: benchmarkCluster, PodUID: benchmarkPodUID, InstanceName: benchmarkInstance,
 		Sequence: 1, Payload: clearPayload,
 	}
 	if result := service.Handle(clear, true); result.Disposition != events.Ack || result.Err != nil {
 		b.Fatalf("initialize clear disposition=%v err=%v", result.Disposition, result.Err)
 	}
 	warmup := events.KafkaKVEventMessage{
-		ModelName: benchmarkModel, InstanceName: benchmarkInstance,
+		ClusterName: benchmarkCluster, PodUID: benchmarkPodUID, InstanceName: benchmarkInstance,
 		Sequence: 2, Payload: storePayload,
 	}
 	if result := service.Handle(warmup, true); result.Disposition != events.Ack || result.Err != nil {
@@ -215,31 +586,21 @@ func benchmarkStorePayload(b *testing.B, eventCount, hashesPerEvent int) []byte 
 func assertPipelineState(b *testing.B, fixture pipelineFixture, hashesPerEvent int, sequence uint64) {
 	b.Helper()
 	key := cursor.Key{
-		ModelName: benchmarkModel, InstanceName: benchmarkInstance, AttnDPRank: 0,
+		ModelName: benchmarkModel, PodIP: benchmarkInstance, RankID: 0,
 	}
 	snapshot := fixture.service.Cursors().Snapshot(key)
 	if snapshot.State != cursor.StateHealthy || snapshot.LastSequence != sequence {
 		b.Fatalf("cursor=%+v, want healthy|%d", snapshot, sequence)
 	}
-	hashes := make([]kvcache.PrefixHash, hashesPerEvent)
+	worker := kvcache.WorkerKey{PodIP: benchmarkInstance, RankID: 0}
+	nodes, workerHashes := fixture.service.Cache().Snapshot(benchmarkModel)
 	for index := range hashesPerEvent {
-		hashes[index] = kvcache.PrefixHash(index + 1)
-	}
-	result := fixture.service.MatchPrefix(benchmarkModel, hashes)
-	if len(result.Matches) != 1 || result.Matches[0].MatchedBlocks != hashesPerEvent {
-		b.Fatalf("matches=%+v, want one %d-block match", result.Matches, hashesPerEvent)
-	}
-	if fixture.client == nil {
-		return
-	}
-	keys := kvsink.NewKeys(benchmarkPrefix)
-	worker := kvcache.WorkerKey{InstanceName: benchmarkInstance, AttnDPRank: 0}
-	value, err := fixture.client.Get(keys.Cursor(benchmarkModel, worker)).Result()
-	if err != nil {
-		b.Fatal(err)
-	}
-	want := "healthy|" + strconv.FormatUint(sequence, 10)
-	if value != want {
-		b.Fatalf("redis cursor=%q, want %q", value, want)
+		hash := kvcache.PrefixHash(index + 1)
+		if nodes[hash] == nil {
+			b.Fatalf("snapshot misses node %d", hash)
+		}
+		if _, exists := workerHashes[worker][hash]; !exists {
+			b.Fatalf("reverse index misses worker %+v hash %d", worker, hash)
+		}
 	}
 }

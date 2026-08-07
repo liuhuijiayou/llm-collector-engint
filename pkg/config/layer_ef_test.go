@@ -64,6 +64,8 @@ func TestParseRejectsNegativeLayerEFValues(t *testing.T) {
 		`"redis_sink_shards":-1`,
 		`"redis_sink_max_retry":-1`,
 		`"redis_cursor_ttl_seconds":-1`,
+		`"redis_snapshot_interval_seconds":-1`,
+		`"redis_snapshot_generation_ttl_seconds":-1`,
 		`"recovery_scan_batch_size":-1`,
 		`"recovery_load_concurrency":-1`,
 		`"recovery_pipeline_depth":-1`,
@@ -82,8 +84,8 @@ func TestLayerEFDurationDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.RecoveryTimeout().Minutes(); got != 5 {
-		t.Errorf("RecoveryTimeout=%v minutes, want 5", got)
+	if got := cfg.RecoveryTimeout(); got != 5*time.Second {
+		t.Errorf("RecoveryTimeout=%v, want 5s", got)
 	}
 	if got := cfg.CatchUpFreshness().Seconds(); got != 5 {
 		t.Errorf("CatchUpFreshness=%v seconds, want 5", got)
@@ -94,10 +96,16 @@ func TestLayerEFDurationDefaults(t *testing.T) {
 	if got := cfg.RedisCursorTTL(); got != 72*time.Hour {
 		t.Errorf("RedisCursorTTL=%v, want 72h", got)
 	}
+	if got := cfg.RedisSnapshotInterval(); got != 30*time.Second {
+		t.Errorf("RedisSnapshotInterval=%v, want 30s", got)
+	}
+	if got := cfg.RedisSnapshotGenerationTTL(); got != 7*24*time.Hour {
+		t.Errorf("RedisSnapshotGenerationTTL=%v, want 7d", got)
+	}
 }
 
 func TestLayerEFDurationOverrides(t *testing.T) {
-	cfg, err := Parse(layerEFConfig(`"recovery_timeout_seconds":60,"catchup_freshness_seconds":9,"catchup_idle_seconds":7,"redis_cursor_ttl_seconds":3600`))
+	cfg, err := Parse(layerEFConfig(`"recovery_timeout_seconds":60,"catchup_freshness_seconds":9,"catchup_idle_seconds":7,"redis_cursor_ttl_seconds":3600,"redis_snapshot_interval_seconds":45,"redis_snapshot_generation_ttl_seconds":3600`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +120,17 @@ func TestLayerEFDurationOverrides(t *testing.T) {
 	}
 	if got := cfg.RedisCursorTTL(); got != time.Hour {
 		t.Errorf("RedisCursorTTL=%v, want 1h", got)
+	}
+	if got := cfg.RedisSnapshotInterval(); got != 45*time.Second {
+		t.Errorf("RedisSnapshotInterval=%v, want 45s", got)
+	}
+	if got := cfg.RedisSnapshotGenerationTTL(); got != time.Hour {
+		t.Errorf("RedisSnapshotGenerationTTL=%v, want 1h", got)
+	}
+}
+
+func TestParseRejectsSnapshotTTLNotLongerThanInterval(t *testing.T) {
+	if _, err := Parse(layerEFConfig(`"redis_snapshot_interval_seconds":60,"redis_snapshot_generation_ttl_seconds":60`)); err == nil {
+		t.Fatal("snapshot generation TTL equal to interval was accepted")
 	}
 }

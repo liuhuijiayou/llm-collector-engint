@@ -4,8 +4,8 @@ import "time"
 
 // StagedDelta 描述一次 ApplyBatch / ClearRank 对内存账本的净变更。
 //
-// 它是纯值型结构：所有字段在 Cache 写锁内构造完成，不与 Cache 内部状态共享
-// 任何可变指针。这样 Layer E 可以在锁外安全消费，无需再次加锁。
+// 它是纯值型结构：所有字段在当前 WorkerState 写锁内构造完成，不与 Cache
+// 内部状态共享任何可变指针。这样 Layer E 可以在锁外安全消费，无需再次加锁。
 //
 // Layer E 依赖它做到「不回查 Redis 就能生成删除命令」：Drops 精确记录了被
 // 删除的 (hash, medium)，因此 ClearRank 不需要 SMEMBERS 整个 worker 集合，
@@ -51,8 +51,9 @@ type PlacementDrop struct {
 	Hash PrefixHash
 	// Media 是本次被删除的 medium 列表。
 	Media []string
-	// NodeRemoved 为 true 表示该节点删除后已没有任何 placement，
-	// Layer E 可以直接删掉对应的 Redis key。
+	// NodeRemoved 在 Worker 私有索引中保守保持 false：本地状态无法在不扫描
+	// 其他 Worker 的情况下判断模型级同 Hash 是否仍有 placement。该字段只供
+	// 旧 Layer E 兼容消费；周期性 FullSnapshot 不依赖它。
 	NodeRemoved bool
 }
 

@@ -2,17 +2,56 @@ package kvcache
 
 import "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
 
-// Applier 是 Layer D 的提交能力。Service 先通过 Cache.StageBatch /
-// StageClearRank 计算 delta，交给 Layer E 持久化成功后，才调用这里的方法修改
-// 正式内存；最后再提交 Layer C cursor。
+// Applier 是 Layer D 的直接内存提交能力。
 type Applier interface {
 	ApplyBatch(modelName string, worker WorkerKey, batch kvevent.KVEventBatch) (StagedDelta, error)
 	ClearRank(modelName string, worker WorkerKey) (StagedDelta, error)
 }
 
-// PrefixReader 是 Layer D 的最长连续前缀查询能力。
+// ScheduleRole 标识候选 Worker 在调度中的角色，与 gRPC 协议 ScheduleRole 对应。
+type ScheduleRole int
+
+const (
+	// ScheduleRoleUnspecified 表示未指定 Worker 角色。
+	ScheduleRoleUnspecified ScheduleRole = iota
+	// ScheduleRolePD 表示 P&D 同机 Worker。
+	ScheduleRolePD
+	// ScheduleRolePrefill 表示 PD 分离场景中的 Prefill Worker。
+	ScheduleRolePrefill
+)
+
+// CacheCandidate 是参与 KV Cache 命中查询的候选 Worker。
+type CacheCandidate struct {
+	// PodIP 是 Worker 所在 Pod 的 IP。
+	PodIP string
+	// RankID 是 Worker 的 attention data-parallel rank 标识。
+	RankID int
+}
+
+// CacheMatch 是单个候选 Worker 的 KV Cache 命中结果。
+type CacheMatch struct {
+	// PodIP 是 Worker 所在 Pod 的 IP。
+	PodIP string
+	// RankID 是 Worker 的 attention data-parallel rank 标识。
+	RankID int
+	// MatchedBlocks 是精准命中的 Block 数，取值范围为 [0, len(hashes)]。
+	MatchedBlocks int
+	// HitRate 是精准命中率，取值范围为 [0, 1]。
+	HitRate float64
+}
+
+// CacheMatchResult 包含各候选 Worker 的命中结果。
+type CacheMatchResult struct {
+	// Matches 是各候选 Worker 的命中情况，顺序与输入的 candidates 一致。
+	Matches []CacheMatch
+}
+
+// PrefixReader 保留 Layer D 查询接口；当前实现固定返回空结果。
 type PrefixReader interface {
 	MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult
+	// MatchPrefixByRole 按角色查询候选 Worker 的 KV Cache 精准命中情况。
+	// 返回 ErrModelNotFound 表示按 (ModelName, Role) 未找到任何模型分片。
+	MatchPrefixByRole(modelName string, role ScheduleRole, hashes []PrefixHash, candidates []CacheCandidate) (CacheMatchResult, error)
 }
 
 // Sink 是 Layer E 对 Layer D 暴露的持久化能力。

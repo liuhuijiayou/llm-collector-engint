@@ -15,7 +15,11 @@ import (
 )
 
 type Runtime struct {
-	KafkaTopic                    string            `json:"kafka_topic"`
+	Bizdef          string `json:"bizdef"`
+	KESSServiceName string `json:"kess_service_name"`
+	KafkaTopic      string `json:"kafka_topic"`
+	// KafkaPartitionCount is accepted for Kconf compatibility. Layer A no longer
+	// needs a configured count after removal of the catch-up progress tracker.
 	KafkaPartitionCount           int               `json:"kafka_partition_count"`
 	RedisResource                 string            `json:"redis_resource"`
 	EngineMetricsRetentionSeconds int               `json:"engine_metrics_retention_seconds"`
@@ -25,7 +29,7 @@ type Runtime struct {
 	ExcludedDC                    string            `json:"excluded_dc"`
 	DiscoveryK8S                  *DiscoveryK8S     `json:"discovery_k8s"`
 
-	// Layer E：Redis Sink。把内存账本变更同步写入 Redis 作为恢复用 snapshot。
+	// Layer E：周期性 Redis full snapshot。旧字段名为兼容现有 Kconf 保留。
 	//
 	// RedisSinkEnabled 用指针以区分「未配置」与「显式关闭」：未配置时默认开启。
 	RedisSinkEnabled      *bool  `json:"redis_sink_enabled"`
@@ -33,8 +37,14 @@ type Runtime struct {
 	RedisSinkShards       int    `json:"redis_sink_shards"`
 	RedisSinkMaxRetry     int    `json:"redis_sink_max_retry"`
 	RedisCursorTTLSeconds int    `json:"redis_cursor_ttl_seconds"`
+	// RedisSnapshotIntervalSeconds controls best-effort full checkpoints. The
+	// legacy sink fields remain accepted for configuration compatibility.
+	RedisSnapshotIntervalSeconds int `json:"redis_snapshot_interval_seconds"`
+	// RedisSnapshotGenerationTTLSeconds bounds leaked partial generations and
+	// old payloads. It must be longer than the snapshot interval.
+	RedisSnapshotGenerationTTLSeconds int `json:"redis_snapshot_generation_ttl_seconds"`
 
-	// Layer F：Recovery。启动时从 Redis 恢复内存账本与游标。
+	// Layer F：Recovery。启动时从最近完整 generation 恢复内存账本。
 	RecoveryEnabled         *bool `json:"recovery_enabled"`
 	RecoveryScanBatchSize   int64 `json:"recovery_scan_batch_size"`
 	RecoveryLoadConcurrency int   `json:"recovery_load_concurrency"`
@@ -100,9 +110,6 @@ func Parse(raw string) (Runtime, error) {
 	if cfg.KafkaTopic == "" || cfg.RedisResource == "" {
 		return Runtime{}, fmt.Errorf("kconf YAML has required empty fields")
 	}
-	if cfg.KafkaPartitionCount <= 0 {
-		return Runtime{}, fmt.Errorf("kafka_partition_count must be positive")
-	}
 	if cfg.EngineMetricsRetentionSeconds <= 0 {
 		return Runtime{}, fmt.Errorf("engine_metrics_retention_seconds must be positive")
 	}
@@ -124,8 +131,8 @@ func Parse(raw string) (Runtime, error) {
 // 只拒绝负值；零值一律视为「未配置」并在各层的 withDefaults 中填充默认，
 // 沿用本项目既有的配置风格。
 func (c Runtime) validateLayerEF() error {
-	if c.RedisSinkShards < 0 || c.RedisSinkMaxRetry < 0 || c.RedisCursorTTLSeconds < 0 {
-		return fmt.Errorf("redis sink shards, max retry, and cursor TTL must not be negative")
+	if c.RedisSinkShards < 0 || c.RedisSinkMaxRetry < 0 || c.RedisCursorTTLSeconds < 0 || c.RedisSnapshotIntervalSeconds < 0 || c.RedisSnapshotGenerationTTLSeconds < 0 {
+		return fmt.Errorf("redis sink shards, max retry, cursor TTL, snapshot interval, and generation TTL must not be negative")
 	}
 	if c.RecoveryScanBatchSize < 0 || c.RecoveryLoadConcurrency < 0 || c.RecoveryPipelineDepth < 0 {
 		return fmt.Errorf("recovery scan batch size, load concurrency, and pipeline depth must not be negative")
@@ -139,10 +146,13 @@ func (c Runtime) validateLayerEF() error {
 	if c.SinkEnabled() && !c.RecoveryLoadEnabled() {
 		return fmt.Errorf("redis_sink_enabled requires recovery_enabled: writing without restoring would overwrite the snapshot")
 	}
+	if c.SinkEnabled() && c.RedisSnapshotGenerationTTL() <= c.RedisSnapshotInterval() {
+		return fmt.Errorf("redis snapshot generation TTL must be longer than snapshot interval")
+	}
 	return nil
 }
 
-// SinkEnabled 表示是否启用 Layer E。未配置时默认开启。
+// SinkEnabled 表示是否启用周期性 full snapshot writer。旧名称为配置兼容保留。
 func (c Runtime) SinkEnabled() bool {
 	return c.RedisSinkEnabled == nil || *c.RedisSinkEnabled
 }
@@ -152,8 +162,7 @@ func (c Runtime) RecoveryLoadEnabled() bool {
 	return c.RecoveryEnabled == nil || *c.RecoveryEnabled
 }
 
-// RedisCursorTTL 返回空 worker cursor 的最长保留时间，默认 72 小时。
-// 每次成功写入 cursor 都会刷新 TTL；过期后普通增量仍按未初始化流失败安全处理。
+// RedisCursorTTL 是旧增量 Sink 的兼容配置；周期 full snapshot 不使用它。
 func (c Runtime) RedisCursorTTL() time.Duration {
 	if c.RedisCursorTTLSeconds <= 0 {
 		return 72 * time.Hour
@@ -161,10 +170,25 @@ func (c Runtime) RedisCursorTTL() time.Duration {
 	return time.Duration(c.RedisCursorTTLSeconds) * time.Second
 }
 
-// RecoveryTimeout 返回恢复整体超时，默认 5 分钟。
+func (c Runtime) RedisSnapshotInterval() time.Duration {
+	if c.RedisSnapshotIntervalSeconds <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.RedisSnapshotIntervalSeconds) * time.Second
+}
+
+func (c Runtime) RedisSnapshotGenerationTTL() time.Duration {
+	if c.RedisSnapshotGenerationTTLSeconds <= 0 {
+		return 7 * 24 * time.Hour
+	}
+	return time.Duration(c.RedisSnapshotGenerationTTLSeconds) * time.Second
+}
+
+// RecoveryTimeout 返回近似恢复的启动预算，默认 5 秒。超时后从空 Cache
+// 启动；较大的部署可显式调高，而不需要恢复水位或 catch-up gate。
 func (c Runtime) RecoveryTimeout() time.Duration {
 	if c.RecoveryTimeoutSeconds <= 0 {
-		return 5 * time.Minute
+		return 5 * time.Second
 	}
 	return time.Duration(c.RecoveryTimeoutSeconds) * time.Second
 }

@@ -4,6 +4,7 @@ package grpc
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +60,128 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 		response.Instances = append(response.Instances, item)
 	}
 	return response, nil
+}
+
+// QueryCacheMatches 查询候选 Worker 的 KV Cache 精准命中情况。
+//
+// RPC 层只做候选的基本校验与去重：
+//   - 丢弃 pod_ip 为空或 rank_id 为负的候选；
+//   - 按 (pod_ip, rank_id) 去重，保留首次出现的候选。
+//
+// 角色过滤交给 Service 层：MatchPrefixByRole 按 role 选择查询的分片
+// （PD 或 Prefill；Unspecified 同时查两个分片），候选在分片里找不到对应
+// WorkerState 时自然得到 0 命中。candidates 为空时 Service 会枚举该角色
+// 分片下全部 worker。
+func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatchesRequest) (*pb.QueryCacheMatchesResponse, error) {
+	if request == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	if request.GetModelService() == "" {
+		return nil, status.Error(codes.InvalidArgument, "model_service is required")
+	}
+	if s.kvcache == nil {
+		return &pb.QueryCacheMatchesResponse{
+			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
+			Reason: "kv cache service is not available",
+		}, nil
+	}
+
+	blockHashes := request.GetBlockHashes()
+	candidates := filterCacheCandidates(request.GetCandidates())
+
+	result, err := s.kvcache.MatchPrefixByRole(
+		request.GetModelService(),
+		toKVScheduleRole(request.GetRole()),
+		toPrefixHashes(blockHashes),
+		candidates,
+	)
+	if err != nil {
+		return &pb.QueryCacheMatchesResponse{
+			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
+			Reason: err.Error(),
+		}, nil
+	}
+	return toQueryCacheMatchesResponse(result, blockHashes), nil
+}
+
+// filterCacheCandidates 在 RPC 层对候选 Worker 做基本校验与去重，结果顺序
+// 与输入顺序一致。角色相关的过滤交给 Service 层按分片处理，避免按 pod_ip
+// 字符串启发式误判。
+func filterCacheCandidates(raw []*pb.CacheCandidate) []kvcache.CacheCandidate {
+	seen := make(map[string]struct{}, len(raw))
+	result := make([]kvcache.CacheCandidate, 0, len(raw))
+	for _, candidate := range raw {
+		if candidate == nil {
+			continue
+		}
+		podIP := candidate.GetPodIp()
+		rankID := int(candidate.GetRankId())
+		if podIP == "" || rankID < 0 {
+			continue
+		}
+		key := podIP + "|" + strconv.Itoa(rankID)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, kvcache.CacheCandidate{
+			PodIP:  podIP,
+			RankID: rankID,
+		})
+	}
+	return result
+}
+
+func toKVScheduleRole(role pb.ScheduleRole) kvcache.ScheduleRole {
+	switch role {
+	case pb.ScheduleRole_SCHEDULE_ROLE_PD:
+		return kvcache.ScheduleRolePD
+	case pb.ScheduleRole_SCHEDULE_ROLE_PREFILL:
+		return kvcache.ScheduleRolePrefill
+	default:
+		return kvcache.ScheduleRoleUnspecified
+	}
+}
+
+func toPrefixHashes(blockHashes []uint64) []kvcache.PrefixHash {
+	if len(blockHashes) == 0 {
+		return nil
+	}
+	hashes := make([]kvcache.PrefixHash, 0, len(blockHashes))
+	for _, hash := range blockHashes {
+		hashes = append(hashes, kvcache.PrefixHash(int64(hash)))
+	}
+	return hashes
+}
+
+func toQueryCacheMatchesResponse(result kvcache.CacheMatchResult, blockHashes []uint64) *pb.QueryCacheMatchesResponse {
+	total := int32(len(blockHashes))
+	matches := make([]*pb.CacheMatch, 0, len(result.Matches))
+	anyHit := false
+	for _, match := range result.Matches {
+		matched := int32(match.MatchedBlocks)
+		if matched > 0 {
+			anyHit = true
+		}
+		hitRate := 0.0
+		if total > 0 {
+			hitRate = float64(matched) / float64(total)
+		}
+		matches = append(matches, &pb.CacheMatch{
+			PodIp:         match.PodIP,
+			RankId:        int32(match.RankID),
+			MatchedBlocks: matched,
+			HitRate:       hitRate,
+		})
+	}
+	response := &pb.QueryCacheMatchesResponse{
+		Status:  pb.QueryStatus_QUERY_STATUS_OK,
+		Matches: matches,
+	}
+	if !anyHit {
+		response.Status = pb.QueryStatus_QUERY_STATUS_MISS
+	}
+	return response
 }
 
 func load1(metrics map[string]events.MetricFamily) *float64 {

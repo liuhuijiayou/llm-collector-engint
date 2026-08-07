@@ -2,71 +2,100 @@ package kvcache
 
 import "fmt"
 
-// Restore 用 Layer F 从 Redis snapshot 加载的数据重建内存索引。
-//
-// 它只允许在 Cache 为空时调用（即进程启动、尚未消费任何 Kafka 事件时），
-// 以避免与正在进行的 Apply 竞争或产生半覆盖状态。
-//
-// 传入数据必须已通过 Layer F 的一致性校验：本方法只做不变量的最终防线检查，
-// 不负责自愈。校验失败返回错误，由调用方决定是 crash 还是降级。
+// Restore 保留旧的节点/反向索引签名以兼容 kvrecover。内部会把已校验的共享
+// PrefixNode 展开为 Worker 私有状态。新周期 checkpoint 使用 RestoreFullSnapshot。
 func (c *Cache) Restore(modelName string, nodes map[PrefixHash]*PrefixNode, workerHashes map[WorkerKey]map[PrefixHash]struct{}) error {
 	if err := validateModelName(modelName); err != nil {
 		return err
 	}
-	model := c.getOrCreateModel(modelName)
-	model.mu.Lock()
-	defer model.mu.Unlock()
-
-	if len(model.nodes) != 0 || len(model.workerHashes) != 0 {
-		return fmt.Errorf("kvcache: Restore requires an empty cache")
-	}
 	if err := validateSnapshot(nodes, workerHashes); err != nil {
 		return err
 	}
+	workers := workersFromLegacyIndexes(nodes)
+	return c.restoreModelWorkers(ModelKey{ModelName: modelName, Role: ScheduleRoleUnspecified}, workers)
+}
 
-	model.nodes = make(map[PrefixHash]*PrefixNode, len(nodes))
-	for hash, node := range nodes {
-		placements := make(map[PlacementKey]Placement, len(node.Placements))
-		for key, placement := range node.Placements {
-			placements[key] = placement
-		}
-		model.nodes[hash] = &PrefixNode{
-			Hash:       hash,
-			ParentHash: clonePrefixHash(node.ParentHash),
-			Placements: placements,
-		}
+func (c *Cache) restoreModelWorkers(key ModelKey, workers map[WorkerKey]*WorkerState) error {
+	if err := validateModelName(key.ModelName); err != nil {
+		return err
 	}
-
-	model.workerHashes = make(map[WorkerKey]map[PrefixHash]struct{}, len(workerHashes))
-	for worker, hashes := range workerHashes {
-		copied := make(map[PrefixHash]struct{}, len(hashes))
-		for hash := range hashes {
-			copied[hash] = struct{}{}
+	model := c.getOrCreateModel(key)
+	model.lifecycleMu.Lock()
+	defer model.lifecycleMu.Unlock()
+	if !model.emptyUnlocked() {
+		return fmt.Errorf("kvcache: Restore requires an empty cache")
+	}
+	for worker, state := range workers {
+		if state == nil || len(state.prefixes) == 0 {
+			return fmt.Errorf("kvcache: snapshot worker %+v has empty state", worker)
 		}
-		model.workerHashes[worker] = copied
+		model.workers.Store(worker, cloneWorkerState(state))
 	}
 	return nil
 }
 
-// validateSnapshot 校验 Layer D 文档 §6.3 的两条索引不变量。
+func workersFromLegacyIndexes(nodes map[PrefixHash]*PrefixNode) map[WorkerKey]*WorkerState {
+	workers := make(map[WorkerKey]*WorkerState)
+	for hash, node := range nodes {
+		for placementKey, placement := range node.Placements {
+			state := workers[placementKey.Worker]
+			if state == nil {
+				state = newWorkerState()
+				workers[placementKey.Worker] = state
+			}
+			prefix := state.prefixes[hash]
+			if prefix == nil {
+				prefix = &WorkerPrefix{ParentHash: clonePrefixHash(node.ParentHash), Media: make(map[string]struct{})}
+				state.prefixes[hash] = prefix
+			}
+			prefix.Media[placementKey.Medium] = struct{}{}
+			if placement.UpdatedAt.After(prefix.UpdatedAt) {
+				prefix.UpdatedAt = placement.UpdatedAt
+			}
+		}
+	}
+	return workers
+}
+
+func cloneWorkerState(state *WorkerState) *WorkerState {
+	cloned := newWorkerState()
+	for hash, prefix := range state.prefixes {
+		cloned.prefixes[hash] = cloneWorkerPrefix(prefix)
+	}
+	return cloned
+}
+
+func (c *ModelCache) emptyUnlocked() bool {
+	empty := true
+	c.workers.Range(func(_, value any) bool {
+		state := value.(*WorkerState)
+		state.mu.RLock()
+		hasPrefixes := len(state.prefixes) != 0
+		state.mu.RUnlock()
+		if hasPrefixes {
+			empty = false
+			return false
+		}
+		return true
+	})
+	return empty
+}
+
+// validateSnapshot 校验旧节点/反向索引格式的两条索引不变量。
 func validateSnapshot(nodes map[PrefixHash]*PrefixNode, workerHashes map[WorkerKey]map[PrefixHash]struct{}) error {
 	for hash, node := range nodes {
 		if node == nil {
 			return fmt.Errorf("kvcache: snapshot node %d is nil", hash)
 		}
-		// 不变量：PrefixNode 存在 ⇒ Placements 非空。
 		if len(node.Placements) == 0 {
 			return fmt.Errorf("kvcache: snapshot node %d has no placements", hash)
 		}
-		// 不变量：正向索引中的 worker 必须出现在反向索引中。
 		for key := range node.Placements {
 			if _, exists := workerHashes[key.Worker][hash]; !exists {
 				return fmt.Errorf("kvcache: snapshot node %d placement %+v missing reverse index", hash, key.Worker)
 			}
 		}
 	}
-
-	// 不变量：反向索引中的每个 hash 都必须在正向索引中有该 worker 的 placement。
 	for worker, hashes := range workerHashes {
 		if len(hashes) == 0 {
 			return fmt.Errorf("kvcache: snapshot worker %+v has empty hash set", worker)
@@ -93,35 +122,39 @@ func nodeHasWorker(node *PrefixNode, worker WorkerKey) bool {
 	return false
 }
 
-// Snapshot 返回内存索引的深拷贝，供 Layer F 的往返测试与运维诊断使用。
+// Snapshot 聚合 Worker 私有状态为旧节点/反向索引格式，供兼容测试与诊断使用。
+// 跨 Worker ParentHash 差异无法由旧格式表达；规范持久化请使用 FullSnapshot v2。
 func (c *Cache) Snapshot(modelName string) (map[PrefixHash]*PrefixNode, map[WorkerKey]map[PrefixHash]struct{}) {
-	model, ok := c.findModel(modelName)
+	key := ModelKey{ModelName: modelName, Role: ScheduleRoleUnspecified}
+	model, ok := c.findModel(key)
 	if !ok {
 		return map[PrefixHash]*PrefixNode{}, map[WorkerKey]map[PrefixHash]struct{}{}
 	}
-	model.mu.RLock()
-	defer model.mu.RUnlock()
-
-	nodes := make(map[PrefixHash]*PrefixNode, len(model.nodes))
-	for hash, node := range model.nodes {
-		placements := make(map[PlacementKey]Placement, len(node.Placements))
-		for key, placement := range node.Placements {
-			placements[key] = placement
+	model.lifecycleMu.RLock()
+	defer model.lifecycleMu.RUnlock()
+	nodes := make(map[PrefixHash]*PrefixNode)
+	workerHashes := make(map[WorkerKey]map[PrefixHash]struct{})
+	model.workers.Range(func(workerKey, value any) bool {
+		worker := workerKey.(WorkerKey)
+		state := value.(*WorkerState)
+		state.mu.RLock()
+		for hash, prefix := range state.prefixes {
+			node := nodes[hash]
+			if node == nil {
+				node = &PrefixNode{Hash: hash, ParentHash: clonePrefixHash(prefix.ParentHash), Placements: make(map[PlacementKey]Placement)}
+				nodes[hash] = node
+			}
+			for medium := range prefix.Media {
+				key := PlacementKey{Worker: worker, Medium: medium}
+				node.Placements[key] = Placement{Key: key, UpdatedAt: prefix.UpdatedAt}
+			}
+			if workerHashes[worker] == nil {
+				workerHashes[worker] = make(map[PrefixHash]struct{})
+			}
+			workerHashes[worker][hash] = struct{}{}
 		}
-		nodes[hash] = &PrefixNode{
-			Hash:       hash,
-			ParentHash: clonePrefixHash(node.ParentHash),
-			Placements: placements,
-		}
-	}
-
-	workerHashes := make(map[WorkerKey]map[PrefixHash]struct{}, len(model.workerHashes))
-	for worker, hashes := range model.workerHashes {
-		copied := make(map[PrefixHash]struct{}, len(hashes))
-		for hash := range hashes {
-			copied[hash] = struct{}{}
-		}
-		workerHashes[worker] = copied
-	}
+		state.mu.RUnlock()
+		return true
+	})
 	return nodes, workerHashes
 }

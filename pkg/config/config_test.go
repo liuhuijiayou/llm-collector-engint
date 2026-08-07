@@ -34,10 +34,9 @@ func TestParseShortLeaderLease(t *testing.T) {
 	}
 }
 
-func TestParseRequiresKafkaPartitionCount(t *testing.T) {
-	_, err := Parse(`{"kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`)
-	if err == nil || !strings.Contains(err.Error(), "kafka_partition_count") {
-		t.Fatalf("missing kafka_partition_count error = %v", err)
+func TestParseAllowsMissingKafkaPartitionCount(t *testing.T) {
+	if _, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`); err != nil {
+		t.Fatalf("missing legacy kafka_partition_count rejected: %v", err)
 	}
 }
 

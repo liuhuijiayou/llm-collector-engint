@@ -66,8 +66,8 @@ func benchmarkSnapshotData(b *testing.B, client *redis.Client, nodeCount, worker
 	}
 	expiresAt := float64(time.Now().Add(time.Hour).Unix())
 	for workerIndex := range workerCount {
-		worker := kvcache.WorkerKey{InstanceName: fmt.Sprintf("engine-%04d", workerIndex), AttnDPRank: 0}
-		member := fmt.Sprintf("%s|%d", worker.InstanceName, worker.AttnDPRank)
+		worker := kvcache.WorkerKey{PodIP: fmt.Sprintf("engine-%04d", workerIndex), RankID: 0}
+		member := fmt.Sprintf("%s|%d", worker.PodIP, worker.RankID)
 		pipe := client.Pipeline()
 		pipe.SAdd(keys.Workers(modelName), member)
 		pipe.ZAdd(keys.CursorWorkers(modelName), &redis.Z{Score: expiresAt, Member: member})

@@ -54,7 +54,7 @@ func benchmarkDelta(putCount int) kvcache.StagedDelta {
 	}
 	return kvcache.StagedDelta{
 		ModelName: "benchmark-model",
-		Worker:    kvcache.WorkerKey{InstanceName: "benchmark-engine", AttnDPRank: 0},
+		Worker:    kvcache.WorkerKey{PodIP: "benchmark-engine", RankID: 0},
 		Puts:      puts, SeqHi: 1, CursorState: "healthy",
 	}
 }

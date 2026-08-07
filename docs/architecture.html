@@ -268,7 +268,7 @@
         <div class="status-grid">
           <div class="status done"><strong><span class="badge done">已实现</span>KV Cache A→F</strong>解码、序列校验、内存索引、Redis Sink、恢复与 Kafka 追平已接入主流程；Layer A 严格接受 collector typed envelope。</div>
           <div class="status done"><strong><span class="badge done">已实现</span>Discovery</strong>监听多个 Kubernetes 集群，维护当前推理实例列表。</div>
-          <div class="status pending"><strong><span class="badge pending">未暴露</span>业务查询 API</strong><code>MatchPrefix</code> 已在包内实现，但 HTTP `/v1` 与 gRPC RPC 尚未实现。</div>
+          <div class="status pending"><strong><span class="badge pending">待实现</span>业务查询</strong><code>MatchPrefix</code> 接口当前固定返回空结果，HTTP `/v1` 与 gRPC RPC 也尚未实现。</div>
           <div class="status pending"><strong><span class="badge pending">占位</span>Metrics</strong>collector 可生产 engine_metrics；Lucario 已能识别和路由，但领域 handler 仍为空实现。</div>
         </div>
       </section>
@@ -289,13 +289,13 @@
             <div class="layer"><b>B</b><div><strong>Decode &amp; Normalize</strong>解析 KVEventBatch</div></div>
             <div class="layer"><b>C</b><div><strong>Sequence Cursor</strong>去重、gap、stale、barrier</div></div>
             <div class="layer"><b>D</b><div><strong>In-memory Index</strong>PrefixHash 正反向索引</div></div>
-            <div class="layer"><b>E</b><div><strong>Redis Sink</strong>同步幂等持久化</div></div>
-            <div class="layer"><b>F</b><div><strong>Recovery &amp; Ready</strong>恢复、追平与服务门控</div></div>
+            <div class="layer"><b>E</b><div><strong>Periodic Snapshot</strong>异步完整 checkpoint</div></div>
+            <div class="layer"><b>F</b><div><strong>Recovery</strong>best-effort 快照恢复</div></div>
           </div>
         </div>
         <p>collector 按 <code>(InstanceName, DPRank)</code> 建立 ZMQ SUB，只解析三帧边界和 8 字节大端序 sequence，原样透传 SGLang msgpack payload；实例退出、重启、配置变化或消息超限时可合成 <code>AllBlocksCleared</code>。</p>
         <p>只有取得 <code>lucario:leader</code> lease 的进程才会恢复 snapshot、启动 Kafka Consumer 并最终对外激活。Consumer group 为 <code>${KWS_SERVICE_NAME}-${KWS_SERVICE_PAZ}-${KWS_SERVICE_STAGE}-kv-leader</code> 的小写形式，不包含 Pod 名。</p>
-        <div class="callout warning">等待选主、snapshot 恢复和 Kafka catch-up 期间，HTTP listener 虽已建立，但 <code>/healthz</code> 返回 503，其他 HTTP 请求和 gRPC unary 请求由 active gate 拒绝。</div>
+        <div class="callout warning">等待选主和 snapshot 恢复期间，HTTP listener 虽已建立，但 <code>/healthz</code> 返回 503，其他 HTTP 请求和 gRPC unary 请求由 active gate 拒绝。</div>
       </section>
 
       <section id="layers">
@@ -307,8 +307,8 @@
               <tr><td>A · Kafka Ingress</td><td><code>pkg/consumer</code></td><td>从 collector 写入的 Kafka topic 拉取 record，严格解码 typed 信封，按顶层 type 路由，规范化 cluster/pod 身份，并控制重试与 offset 提交。</td></tr>
               <tr><td>B · Decode</td><td><code>pkg/kvevent</code></td><td>从 Payload 解码 SGLang 原生 <code>KVEventBatch</code>。</td></tr>
               <tr><td>C · Cursor</td><td><code>pkg/cursor</code></td><td>按 instance/rank 判断连续性、重复、gap、stale 与 clear barrier。</td></tr>
-              <tr><td>D · Memory</td><td><code>pkg/kvcache</code></td><td>原子维护 PrefixHash 节点和 worker 反向索引，提供最长连续前缀匹配。</td></tr>
-              <tr><td>E · Redis</td><td><code>pkg/kvsink</code></td><td>将 staged delta 同步、幂等写入 Redis，最后写 cursor 完成标记。</td></tr>
+              <tr><td>D · Memory</td><td><code>pkg/kvcache</code></td><td>原子维护 PrefixHash 节点和 worker 反向索引；查询算法暂时置空。</td></tr>
+              <tr><td>E · Snapshot</td><td><code>pkg/kvsnapshot</code></td><td>每 30 秒异步写入一代完整 Redis checkpoint，保留 active/previous 两代。</td></tr>
               <tr><td>F · Recovery</td><td><code>pkg/kvrecover</code></td><td>启动恢复 snapshot/cursor，并在 Kafka 追平后打开 ready gate。</td></tr>
             </tbody>
           </table>
@@ -349,7 +349,7 @@
 
       <section id="consistency">
         <h2>4. 一致性模型</h2>
-        <div class="callout"><strong>核心不变量：C ≤ R</strong><br>C 是 consumer group 已提交的 Kafka offset，R 是 Redis 已完整持久化的数据水位。Redis 成功后才允许 Kafka Commit。</div>
+        <div class="callout"><strong>热路径优先</strong><br>内存 Apply 成功后即可提交 Kafka；Redis 是 best-effort 周期快照，失败只告警，不阻塞消费。</div>
         <ul>
           <li>Redis Flush 或临时错误返回 Retry；当前 partition 指数退避，不提交 offset。</li>
           <li>协议或不可重试数据错误返回 Drop 并提交；parent 冲突还会将对应 rank 标记为 stale。</li>
@@ -386,11 +386,11 @@
           <li>加载 Kconf，创建 Redis、HTTP listener、leader elector 和 Discovery。</li>
           <li>创建 KV、Metrics、Kafka Consumer 与 KESS gRPC；API 保持 inactive/not-ready。</li>
           <li>竞争 leader lease；超时未获得 lease 则启动失败。</li>
-          <li>leader 在 Kafka 启动前从 Redis 恢复 snapshot 与 cursor。</li>
-          <li>注入 Redis Sink，启动稳定 group 的 Kafka Consumer 和 KESS。</li>
-          <li>等待所有配置 partition 追平；之后打开 HTTP/gRPC active 和 health ready。</li>
+          <li>leader 在 Kafka 启动前 best-effort 恢复最近完整 snapshot。</li>
+          <li>启动周期 snapshot、稳定 group 的 Kafka Consumer 和 KESS。</li>
+          <li>Consumer 与 KESS 启动成功后打开 HTTP/gRPC active 和 health ready。</li>
         </ol>
-        <p>由于底层 Kafka 封装不暴露 high watermark，catch-up 通过“消息时间足够新”或“无 in-flight 且达到 idle 窗口”近似判断。空 partition 经过完整 idle 窗口也视为追平。</p>
+        <p>Kafka 回调正常返回后由框架自动 Mark，并由后台协程周期 Commit；不再逐消息同步 Commit，也不再维护 catch-up progress。</p>
         <h3>失败与停机</h3>
         <p>HTTP、Kafka、KESS 或 elector 异常退出，以及任何服务阶段失租，都会终止当前进程。停机时先清除 ready/active/leader deadline，再在同一 10 秒期限内并行停止 HTTP、Kafka、KESS、elector 和 Discovery，最后关闭 Redis。</p>
       </section>
@@ -402,11 +402,10 @@
           <div class="module"><strong><code>pkg/config</code></strong>Kconf、端口、Layer E/F 默认值与组合校验。</div>
           <div class="module"><strong><code>pkg/leader</code></strong>Redis lease 获取、续租、释放与本地 deadline。</div>
           <div class="module"><strong><code>pkg/discovery</code></strong>Kubernetes Pod 监听和实例索引。</div>
-          <div class="module"><strong><code>pkg/consumer</code></strong>Kafka 顺序处理、重试、提交和追平进度。</div>
+          <div class="module"><strong><code>pkg/consumer</code></strong>Kafka 顺序处理、重试和自动 Mark/Commit。</div>
           <div class="module"><strong><code>pkg/cursor</code></strong>per-rank sequence 状态机。</div>
-          <div class="module"><strong><code>pkg/kvcache</code></strong>内存账本、staging、apply/clear 与前缀匹配。</div>
-          <div class="module"><strong><code>pkg/kvsink</code></strong>Redis schema、同步写入、重试和内部指标。</div>
-          <div class="module"><strong><code>pkg/kvrecover</code></strong>snapshot 加载、修复和 catch-up 协调。</div>
+          <div class="module"><strong><code>pkg/kvcache</code></strong>内存账本与直接 apply/clear；查询接口当前返回空结果。</div>
+          <div class="module"><strong><code>pkg/kvsnapshot</code></strong>完整快照导出、分块、双代保存与恢复。</div>
           <div class="module"><strong><code>pkg/api/*</code></strong>健康检查、前端、active gate 与空 gRPC service。</div>
         </div>
       </section>
@@ -417,18 +416,12 @@
           <table>
             <thead><tr><th>配置</th><th>默认行为</th><th>说明</th></tr></thead>
             <tbody>
-              <tr><td><code>kafka_partition_count</code></td><td>必填</td><td>Catch-up 期望检查的 partition 数。</td></tr>
-              <tr><td><code>redis_sink_enabled</code></td><td>开启</td><td>Layer E Redis Sink。</td></tr>
+              <tr><td><code>kafka_partition_count</code></td><td>可省略</td><td>旧 catch-up 配置兼容字段，当前不使用。</td></tr>
+              <tr><td><code>redis_sink_enabled</code></td><td>开启</td><td>周期完整 snapshot 写入开关。</td></tr>
               <tr><td><code>recovery_enabled</code></td><td>开启</td><td>Layer F snapshot 恢复。</td></tr>
-              <tr><td><code>redis_sink_shards</code></td><td>8</td><td>Sink worker 锁分片。</td></tr>
-              <tr><td><code>redis_sink_max_retry</code></td><td>10</td><td>单次 Flush 内部重试。</td></tr>
-              <tr><td><code>redis_cursor_ttl_seconds</code></td><td>72 小时</td><td>cursor 静默保留期。</td></tr>
-              <tr><td><code>recovery_scan_batch_size</code></td><td>500</td><td>SSCAN COUNT。</td></tr>
-              <tr><td><code>recovery_load_concurrency</code></td><td>4</td><td>并行 worker 加载数。</td></tr>
-              <tr><td><code>recovery_pipeline_depth</code></td><td>500</td><td>单批节点 HGETALL 数量。</td></tr>
-              <tr><td><code>recovery_timeout_seconds</code></td><td>5 分钟</td><td>snapshot 加载与 catch-up 各自超时。</td></tr>
-              <tr><td><code>catchup_freshness_seconds</code></td><td>5 秒</td><td>消息新鲜度阈值。</td></tr>
-              <tr><td><code>catchup_idle_seconds</code></td><td>3 秒</td><td>partition 空闲追平阈值。</td></tr>
+              <tr><td><code>redis_snapshot_interval_seconds</code></td><td>30 秒</td><td>完整快照周期。</td></tr>
+              <tr><td><code>redis_snapshot_generation_ttl_seconds</code></td><td>7 天</td><td>失败或孤儿 generation 的兜底回收周期。</td></tr>
+              <tr><td><code>recovery_timeout_seconds</code></td><td>5 秒</td><td>近似恢复启动预算；超时后空 Cache 启动。</td></tr>
             </tbody>
           </table>
         </div>
@@ -444,7 +437,7 @@
           <div class="limit"><strong>Leader fencing</strong>epoch 只有观测接口，未参与写入阻断。</div>
           <div class="limit"><strong>变更并发</strong>全局 mutation mutex 限制写吞吐。</div>
           <div class="limit"><strong>Redis Big Key</strong>节点 Hash 和 worker Set 尚未二次分片。</div>
-          <div class="limit"><strong>Catch-up 精度</strong>使用时间/空闲窗口，而非精确 Kafka lag。</div>
+          <div class="limit"><strong>近似恢复</strong>快照可能落后于 Kafka committed offset。</div>
         </div>
       </section>
 

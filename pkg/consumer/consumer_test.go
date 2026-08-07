@@ -3,13 +3,11 @@ package consumer
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -37,17 +35,30 @@ func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
 	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 }
 
-func TestClaimDispatchesSynchronously(t *testing.T) {
+func TestConsumerParameterUsesAutomaticCommit(t *testing.T) {
+	parameter := newConsumerParameter("topic", "group", "bizdef", &Consumer{})
+	if parameter.ManualCommit || parameter.ManualMark {
+		t.Fatalf("manual commit settings enabled: commit=%v mark=%v", parameter.ManualCommit, parameter.ManualMark)
+	}
+	if _, ok := parameter.Claim.(autoClaim); !ok || parameter.ManualClaim != nil {
+		t.Fatalf("automatic claim not configured: Claim=%T ManualClaim=%T", parameter.Claim, parameter.ManualClaim)
+	}
+	if !parameter.AbandonPrefetchedMessagesOnSessionDone {
+		t.Fatal("prefetched messages remain enabled after session shutdown")
+	}
+}
+
+func TestAutoClaimDispatchesSynchronously(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan struct{})
-	c := claim{dispatch: func([]byte) (bool, error) {
+	c := autoClaim{dispatch: func([]byte) (bool, error) {
 		close(started)
 		<-release
 		return true, nil
-	}, mark: func(fwkafka.MessageContext, fwkafka.KSConsumerSession) {}}
+	}}
 	go func() {
-		c.Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
+		c.Consume(nil, fwkafka.MessageContext{})
 		close(done)
 	}()
 	<-started
@@ -60,69 +71,20 @@ func TestClaimDispatchesSynchronously(t *testing.T) {
 	<-done
 }
 
-func TestClaimDropsHandlerPanic(t *testing.T) {
-	claim{dispatch: func([]byte) (bool, error) { panic("failed") }}.Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
+func TestAutoClaimLeavesUncommittableEventUnmarked(t *testing.T) {
+	defer func() {
+		if recovered := recover(); recovered == nil {
+			t.Fatal("uncommittable callback returned normally")
+		}
+	}()
+	autoClaim{dispatch: func([]byte) (bool, error) {
+		return false, errors.New("retry aborted")
+	}}.Consume(nil, fwkafka.MessageContext{})
 }
 
-func TestClaimMarksOnlyCommittableEvents(t *testing.T) {
-	marks := 0
-	mark := func(fwkafka.MessageContext, fwkafka.KSConsumerSession) { marks++ }
-	claim{dispatch: func([]byte) (bool, error) { return true, nil }, mark: mark}.
-		Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
-	claim{dispatch: func([]byte) (bool, error) { return false, errors.New("retry aborted") }, mark: mark}.
-		Consume(nil, fwkafka.MessageContext{}, fwkafka.KSConsumerSession{})
-	if marks != 1 {
-		t.Fatalf("offset marks = %d, want 1", marks)
-	}
-}
-
-func TestClaimCompletesPartitionOnlyAfterSuccessfulDispatchAndMark(t *testing.T) {
-	var order []string
-	c := claim{
-		begin: func(partition int32) {
-			order = append(order, "begin")
-		},
-		dispatch: func([]byte) (bool, error) {
-			order = append(order, "dispatch")
-			return true, nil
-		},
-		mark: func(fwkafka.MessageContext, fwkafka.KSConsumerSession) {
-			order = append(order, "mark")
-		},
-		complete: func(partition int32, messageTime time.Time) {
-			order = append(order, "complete")
-		},
-	}
-	c.Consume(nil, fwkafka.MessageContext{Partition: 2}, fwkafka.KSConsumerSession{})
-	if got := fmt.Sprint(order); got != "[begin dispatch mark complete]" {
-		t.Fatalf("callback order = %s", got)
-	}
-
-	completed := false
-	claim{
-		begin:    func(int32) {},
-		dispatch: func([]byte) (bool, error) { return false, errors.New("retry") },
-		complete: func(int32, time.Time) { completed = true },
-	}.Consume(nil, fwkafka.MessageContext{Partition: 2}, fwkafka.KSConsumerSession{})
-	if completed {
-		t.Fatal("uncommittable message advanced partition progress")
-	}
-}
-
-func TestConsumerTracksProgressPerPartition(t *testing.T) {
-	c := &Consumer{expectedPartitions: 4, partitionProgress: make(map[int32]kvrecover.PartitionProgress)}
-	c.beginPartition(1)
-	if state := c.ProgressSnapshot().Partitions[1]; !state.InFlight || !state.Seen {
-		t.Fatalf("partition 1 begin state = %+v", state)
-	}
-	c.completePartition(1, time.Unix(100, 0))
-	state := c.ProgressSnapshot().Partitions[1]
-	if state.InFlight || state.MessageTime != time.Unix(100, 0) || state.CompletedAt.IsZero() {
-		t.Fatalf("partition 1 completed state = %+v", state)
-	}
-	if _, exists := c.ProgressSnapshot().Partitions[0]; exists {
-		t.Fatal("partition 1 progress leaked into partition 0")
-	}
+func TestAutoClaimReturnsNormallyForCommittableEvent(t *testing.T) {
+	autoClaim{dispatch: func([]byte) (bool, error) { return true, nil }}.
+		Consume(nil, fwkafka.MessageContext{})
 }
 
 func TestDispatchDropsInvalidEvents(t *testing.T) {
@@ -268,6 +230,26 @@ func TestDispatchRetriesThenAcks(t *testing.T) {
 	}
 }
 
+func TestDispatchRetriesHandlerPanicWithoutCommitting(t *testing.T) {
+	attempts := 0
+	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return true },
+		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			attempts++
+			if attempts == 1 {
+				panic("temporary handler failure")
+			}
+			return events.Result{Disposition: events.Ack}
+		}}
+	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})
+	shouldMark, err := c.dispatch(value)
+	if err != nil || !shouldMark {
+		t.Fatalf("dispatch after panic: shouldMark=%v err=%v", shouldMark, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("handler attempts=%d, want 2", attempts)
+	}
+}
+
 func TestDispatchDoesNotMarkAfterLeaseLostDuringHandler(t *testing.T) {
 	leader := true
 	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return leader },
@@ -330,8 +312,10 @@ func TestDispatchAbortsRetryOnShutdown(t *testing.T) {
 }
 
 func TestDispatchRejectsInvalidDisposition(t *testing.T) {
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+	stop := make(chan struct{})
+	c := &Consumer{stop: stop, isLeader: func() bool { return false },
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result {
+			close(stop)
 			return events.Result{Disposition: events.Disposition(99)}
 		}}
 	value := mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")})

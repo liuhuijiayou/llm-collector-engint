@@ -451,7 +451,7 @@ func (l *Loader) loadCursors(ctx context.Context, modelName string, workers []kv
 			report.add(KindReadError)
 			continue
 		}
-		cursors[cursor.Key{ModelName: modelName, InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}] = cursor.Snapshot{
+		cursors[cursor.Key{ModelName: modelName, PodIP: worker.PodIP, RankID: worker.RankID}] = cursor.Snapshot{
 			State:        cursor.ParseState(state),
 			LastSequence: sequence,
 		}

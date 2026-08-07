@@ -60,8 +60,8 @@ func (h *harness) applyModel(t *testing.T, cache *kvcache.Cache, modelName strin
 func TestRoundTripRestoresMultipleModelsIndependently(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	workerA := kvcache.WorkerKey{InstanceName: "engine-a", AttnDPRank: 0}
-	workerB := kvcache.WorkerKey{InstanceName: "engine-b", AttnDPRank: 0}
+	workerA := kvcache.WorkerKey{PodIP: "engine-a", RankID: 0}
+	workerB := kvcache.WorkerKey{PodIP: "engine-b", RankID: 0}
 	parent := int64(999)
 	h.applyModel(t, source, "model-a", workerA, 1, stored([]int64{101}, nil, "GPU"))
 	h.applyModel(t, source, "model-b", workerB, 1, stored([]int64{101}, &parent, "CPU"))
@@ -79,12 +79,8 @@ func TestRoundTripRestoresMultipleModelsIndependently(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if matches := restored.MatchPrefix("model-a", []kvcache.PrefixHash{101}).Matches; len(matches) != 1 || matches[0].Worker != workerA {
-		t.Fatalf("model-a matches=%+v", matches)
-	}
-	if matches := restored.MatchPrefix("model-b", []kvcache.PrefixHash{101}).Matches; len(matches) != 1 || matches[0].Worker != workerB {
-		t.Fatalf("model-b matches=%+v", matches)
-	}
+	assertCachePlacement(t, restored, "model-a", workerA, 101)
+	assertCachePlacement(t, restored, "model-b", workerB, 101)
 }
 
 func (h *harness) clear(t *testing.T, cache *kvcache.Cache, worker kvcache.WorkerKey, seq uint64) {
@@ -120,8 +116,8 @@ func removed(hashes ...int64) kvevent.KVEvent {
 func TestRoundTripRestoresIdenticalState(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	workerA := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
-	workerB := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 1}
+	workerA := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
+	workerB := kvcache.WorkerKey{PodIP: "engine-2", RankID: 1}
 
 	// 一条三级前缀链，外加共享前缀与多 medium。
 	h.apply(t, source, workerA, 11, stored([]int64{101, 102, 103}, nil, "GPU"))
@@ -139,20 +135,24 @@ func TestRoundTripRestoresIdenticalState(t *testing.T) {
 
 	assertSameCache(t, source, restored)
 
-	// 链式匹配能力必须完整保留——这依赖 __parent 的正确往返。
-	matches := restored.MatchPrefix(testModelName, []kvcache.PrefixHash{101, 102, 103}).Matches
-	if len(matches) != 2 {
-		t.Fatalf("matches=%d, want 2", len(matches))
+}
+
+func assertCachePlacement(t *testing.T, cache *kvcache.Cache, modelName string, worker kvcache.WorkerKey, hash kvcache.PrefixHash) {
+	t.Helper()
+	nodes, workerHashes := cache.Snapshot(modelName)
+	node := nodes[hash]
+	if node == nil {
+		t.Fatalf("cache misses node %d", hash)
 	}
-	byWorker := make(map[kvcache.WorkerKey]int, len(matches))
-	for _, match := range matches {
-		byWorker[match.Worker] = match.MatchedBlocks
+	found := false
+	for key := range node.Placements {
+		found = found || key.Worker == worker
 	}
-	if byWorker[workerA] != 3 {
-		t.Fatalf("workerA matched=%d, want 3", byWorker[workerA])
+	if !found {
+		t.Fatalf("node %d misses worker %+v", hash, worker)
 	}
-	if byWorker[workerB] != 2 {
-		t.Fatalf("workerB matched=%d, want 2", byWorker[workerB])
+	if _, exists := workerHashes[worker][hash]; !exists {
+		t.Fatalf("reverse index misses worker %+v hash %d", worker, hash)
 	}
 }
 
@@ -160,7 +160,7 @@ func TestRoundTripRestoresIdenticalState(t *testing.T) {
 func TestRoundTripDistinguishesRootFromZeroParent(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	zero := int64(0)
 
 	// hash 0 是根节点；hash 101 的父恰好是 0。
@@ -185,7 +185,7 @@ func TestRoundTripDistinguishesRootFromZeroParent(t *testing.T) {
 func TestRoundTripRestoresCursorState(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 2}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 2}
 	h.apply(t, source, worker, 42, stored([]int64{101}, nil, "GPU"))
 
 	result, err := h.loader.Load(context.Background())
@@ -193,7 +193,7 @@ func TestRoundTripRestoresCursorState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key := cursor.Key{ModelName: testModelName, InstanceName: "engine-1", AttnDPRank: 2}
+	key := cursor.Key{ModelName: testModelName, PodIP: "engine-1", RankID: 2}
 	snapshot, exists := result.Cursors[key]
 	if !exists {
 		t.Fatal("cursor was not restored")
@@ -217,7 +217,7 @@ func TestRoundTripRestoresCursorState(t *testing.T) {
 func TestRoundTripDoesNotResurrectClearedData(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 
 	h.apply(t, source, worker, 11, stored([]int64{101, 102}, nil, "GPU"))
 	h.clear(t, source, worker, 12)
@@ -232,7 +232,7 @@ func TestRoundTripDoesNotResurrectClearedData(t *testing.T) {
 	if len(testModelResult(result).WorkerHashes) != 0 {
 		t.Fatalf("workerHashes=%d, want 0 after clear", len(testModelResult(result).WorkerHashes))
 	}
-	key := cursor.Key{ModelName: testModelName, InstanceName: worker.InstanceName, AttnDPRank: worker.AttnDPRank}
+	key := cursor.Key{ModelName: testModelName, PodIP: worker.PodIP, RankID: worker.RankID}
 	snapshot, exists := result.Cursors[key]
 	if !exists || snapshot.State != cursor.StateHealthy || snapshot.LastSequence != 12 {
 		t.Fatalf("clear cursor=%+v exists=%v, want healthy|12", snapshot, exists)
@@ -248,7 +248,7 @@ func TestRoundTripDoesNotResurrectClearedData(t *testing.T) {
 
 func TestLoadPrunesExpiredCursorWorkers(t *testing.T) {
 	h := newHarness(t)
-	worker := kvcache.WorkerKey{InstanceName: "expired-engine", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "expired-engine", RankID: 0}
 	member := "expired-engine|0"
 	keys := kvsink.NewKeys(testPrefix)
 	if err := h.client.SAdd(keys.Models(), testModelName).Err(); err != nil {
@@ -278,8 +278,8 @@ func TestLoadPrunesExpiredCursorWorkers(t *testing.T) {
 func TestRoundTripKeepsOtherWorkersAfterRemove(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	workerA := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
-	workerB := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 0}
+	workerA := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
+	workerB := kvcache.WorkerKey{PodIP: "engine-2", RankID: 0}
 
 	h.apply(t, source, workerA, 11, stored([]int64{101}, nil, "GPU"))
 	h.apply(t, source, workerB, 21, stored([]int64{101}, nil, "GPU"))
@@ -309,7 +309,7 @@ func TestRoundTripKeepsOtherWorkersAfterRemove(t *testing.T) {
 func TestRoundTripPreservesDanglingParentForFutureStore(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 
 	h.apply(t, source, worker, 11, stored([]int64{101, 102}, nil, "GPU"))
 	h.apply(t, source, worker, 12, removed(101))
@@ -353,7 +353,7 @@ func TestLoadOnEmptyRedisYieldsEmptyResult(t *testing.T) {
 func TestLoadReportsWorkerSetSize(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	h.apply(t, source, worker, 11, stored([]int64{101, 102, 103}, nil, "GPU"))
 
 	result, err := h.loader.Load(context.Background())
@@ -372,7 +372,7 @@ func TestLoadReportsWorkerSetSize(t *testing.T) {
 func TestLoadHandlesMultiplePipelineBatches(t *testing.T) {
 	h := newHarness(t)
 	source := kvcache.NewCache()
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 
 	hashes := make([]int64, 0, 7)
 	for index := range 7 {

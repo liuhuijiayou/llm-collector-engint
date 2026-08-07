@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
@@ -14,13 +16,19 @@ import (
 
 var ErrLeaderLeaseLost = errors.New("leader lease is not active")
 
+// 编译期断言 *Service 实现 PrefixReader 接口。
+var _ PrefixReader = (*Service)(nil)
+
+// InstanceLookup 抽象 discovery 的实例查询能力，使 Service 可在测试中注入桩。
+// 生产实现由 *discovery.Discovery 提供。
+type InstanceLookup interface {
+	GetInstance(clusterName, podUID string) (discovery.Instance, bool)
+}
+
 type Service struct {
-	discovery *discovery.Discovery
+	discovery InstanceLookup
 	cursors   *cursor.Tracker
 	cache     *Cache
-	// sink 将内存变更同步落到 Redis。nil 表示未启用 Layer E，此时行为
-	// 与引入 Layer E 之前完全一致。
-	sink Sink
 }
 
 func New(discovery *discovery.Discovery) *Service {
@@ -31,8 +39,15 @@ func New(discovery *discovery.Discovery) *Service {
 	}
 }
 
-// SetSink 注入 Layer E。必须在开始消费 Kafka 之前调用。
-func (svc *Service) SetSink(sink Sink) { svc.sink = sink }
+// NewWithLookup 用自定义 InstanceLookup 构造 Service，主要用于不依赖 Kubernetes
+// 的集成与性能测试：调用方可注入一个桩，按 (ClusterName, PodUID) 返回预置实例。
+func NewWithLookup(lookup InstanceLookup) *Service {
+	return &Service{
+		discovery: lookup,
+		cursors:   cursor.NewTracker(),
+		cache:     NewCache(),
+	}
+}
 
 // Cache 暴露内存索引，供 Layer F 恢复时回填 snapshot。
 func (svc *Service) Cache() *Cache { return svc.cache }
@@ -47,15 +62,16 @@ type handleContext struct {
 	batch     kvevent.KVEventBatch
 	key       cursor.Key
 	modelName string
-	// isLeader 门控 Layer E 的 Redis 写入。
-	//
-	// Consumer 只在持有 lease 的 leader 上运行；处理期间一旦失租，本标记会让
-	// flush 返回 Retry，禁止提交 cursor 和 Kafka offset。
+	// modelKey 在 modelName 基础上携带从实例标签推断出的 Worker 角色，
+	// 用于按 (ModelName, Role) 分片访问 Layer D 内存索引。
+	modelKey ModelKey
+	// isLeader 门控内存写入。Consumer 只在持有 lease 的 leader 上运行；
+	// 处理消息前一旦发现失租就返回 Retry，禁止提交 Kafka offset。
 	isLeader bool
 }
 
 // Handle 编排 Layer B→C→D：先解码领域事件，再用 Sequence Cursor 判断可信度，
-// 最后应用到 Layer D。只有 Layer D 与 Layer E 都成功后才提交游标。
+// 最后应用到 Layer D。内存 batch 成功后提交游标。
 //
 // isLeader 表示本 Pod 当前是否持有 leader lease。正常情况下只有 leader 会调用
 // Handle；参数仍在每次处理时检查，以覆盖消息执行过程中失租的竞态窗口。
@@ -64,10 +80,17 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	if err != nil {
 		return handleDecodeError(msg, err)
 	}
+	if !ctx.isLeader {
+		return events.Result{Disposition: events.Retry, Err: ErrLeaderLeaseLost}
+	}
 
-	model := svc.cache.getOrCreateModel(ctx.modelName)
-	model.mutationMu.Lock()
-	defer model.mutationMu.Unlock()
+	model := svc.cache.getOrCreateModel(ctx.modelKey)
+	worker := workerKeyFromCursor(ctx.key)
+	model.lifecycleMu.RLock()
+	defer model.lifecycleMu.RUnlock()
+	state := model.getOrCreateWorker(worker)
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	clearBarrier, err := classifyClearBarrier(ctx.batch)
 	if err != nil {
 		return svc.handleInvalidClearBarrier(ctx, err)
@@ -84,11 +107,21 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 	if err != nil {
 		return handleContext{}, err
 	}
-	modelName := msg.ModelName
-	if modelName == "" && svc.discovery != nil {
+	// 模型名称不在 Kafka 信封中携带，统一通过 discovery 按 (ClusterName, PodUID) 反查。
+	modelName := ""
+	role := ScheduleRoleUnspecified
+	if svc.discovery != nil {
 		if instance, ok := svc.discovery.GetInstance(msg.ClusterName, msg.PodUID); ok {
 			modelName = instance.ModelName
+			role = ScheduleRoleFromInstance(instance.Labels)
 		}
+	}
+	if role == ScheduleRoleUnspecified && (msg.ClusterName != "" || msg.PodUID != "") {
+		slog.Warn("use unspecified schedule role for KV worker",
+			"cluster_name", msg.ClusterName,
+			"pod_uid", msg.PodUID,
+			"instance_name", msg.InstanceName,
+			"model_name", modelName)
 	}
 	if err := validateModelName(modelName); err != nil {
 		return handleContext{}, err
@@ -97,11 +130,12 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 		message:   msg,
 		batch:     batch,
 		modelName: modelName,
+		modelKey:  ModelKey{ModelName: modelName, Role: role},
 		isLeader:  isLeader,
 		key: cursor.Key{
-			ModelName:    modelName,
-			InstanceName: msg.InstanceName,
-			AttnDPRank:   batch.AttnDpRank,
+			ModelName: modelName,
+			PodIP:     msg.InstanceName,
+			RankID:    batch.AttnDpRank,
 		},
 	}, nil
 }
@@ -144,13 +178,17 @@ func (svc *Service) handleInvalidClearBarrier(ctx handleContext, err error) even
 func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluation) events.Result {
 	switch evaluation.Decision {
 	case cursor.DecisionDuplicate, cursor.DecisionStale:
-		// Duplicate 表示该序号已经成功处理过；Stale 表示当前事件流因 Gap 不再可信。
-		// 两者都不应用到 Layer D，也不推进 Cursor，但需要 Ack 以继续寻找恢复用的清空屏障，
-		// 并避免阻塞同一 Kafka 分区中的其他 rank。
+		// Duplicate 表示该序号已经成功处理过；Stale 只保留给非法数据等显式错误，
+		// Gap 本身不会再进入 Stale。两者都 Ack，避免阻塞同一 Kafka 分区。
 		return events.Result{Disposition: events.Ack}
 	case cursor.DecisionGap:
-		// 当前序号不连续。Tracker 已将该流标记为 Stale，由 handleGap 记录缺失范围后 Ack。
+		// 当前序号不连续。记录缺失范围后仍应用本批事件，并在内存成功后
+		// 直接把 Cursor 推进到当前序号。
 		return svc.handleGap(ctx, evaluation)
+	case cursor.DecisionBaseline:
+		// 启动后没有持久化 Cursor 可供判断此前是否缺消息。第一条观察到的
+		// placement 直接作为本地基线，不产生无法证实的 Gap 告警。
+		return svc.handleApply(ctx, evaluation)
 	case cursor.DecisionClearBarrier:
 		// 独立的 AllBlocksCleared 是可信重置点：先清空 Layer D，再重置 Cursor 并恢复 Healthy。
 		return svc.handleClearBarrier(ctx, evaluation)
@@ -169,61 +207,39 @@ func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluat
 	}
 }
 
-// handleGap 记录缺失序号范围。Tracker 已将该流标记为 Stale；这里返回 Ack
-// 继续消费，以便寻找恢复用的 clear barrier，并避免阻塞同分区内其他 rank。
+// handleGap 记录缺失序号范围，然后按 best-effort placement 语义照常应用当前批次。
+// 丢失的 Store 可能造成 false negative，丢失的 Remove 由 placement TTL 后续收敛；
+// Cursor 在内存 batch 成功后直接跳到当前序号。
 func (svc *Service) handleGap(ctx handleContext, evaluation cursor.Evaluation) events.Result {
 	snapshot := svc.cursors.Snapshot(ctx.key)
-	slog.Error("kv sequence gap or missing initialization clear barrier: stream marked stale",
+	slog.Warn("kv sequence gap: apply received batch and advance best-effort cursor",
 		"instance", ctx.message.InstanceName, "attn_dp_rank", ctx.batch.AttnDpRank,
 		"last_sequence", snapshot.LastSequence,
 		"received_sequence", ctx.message.Sequence,
 		"missing_start", evaluation.MissingStart, "missing_end", evaluation.MissingEnd)
-	return events.Result{Disposition: events.Ack}
+	return svc.handleApply(ctx, evaluation)
 }
 
-// handleClearBarrier 先计算清空 delta，Redis 成功后才清理 Layer D 并重置 Cursor。
-// 任一步失败均返回 Retry，正式内存只暴露上一份已完整持久化的状态。
-//
-// 顺序必须保持 Stage → Redis → ClearRank → CommitClearBarrier。Redis 失败时不执行
-// ClearRank，因此查询仍看到上一份已提交状态；重投可从同一基线生成相同 Drops。
+// handleClearBarrier 直接清理正式内存并重置 Cursor。Redis 已退出事件热路径，
+// 周期性完整快照会异步捕获清理后的状态。
 func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	delta, err := svc.stageClearRank(ctx.key)
-	if err != nil {
-		return events.Result{Disposition: events.Retry, Err: err}
-	}
-	delta.SeqHi = evaluation.Sequence
-	delta.CursorState = cursor.StateHealthy.String()
-	if err := svc.flush(ctx, delta); err != nil {
-		return events.Result{Disposition: events.Retry, Err: err}
-	}
-	if _, err := svc.clearRank(ctx.key); err != nil {
-		return events.Result{Disposition: events.Retry, Err: err}
-	}
+	model := svc.cache.getOrCreateModel(ctx.modelKey)
+	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
+	state.clearLocked(ctx.modelName, workerKeyFromCursor(ctx.key))
 	if err := svc.cursors.CommitClearBarrier(evaluation); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
 	return events.Result{Disposition: events.Ack}
 }
 
-// handleApply 先计算连续批次的 delta，持久化成功后再应用 Layer D、提交 Cursor。
-// 任一步失败都返回 Retry，保证内存与 LastSequence 只反映已完整持久化的数据。
-//
-// flush 必须在 CommitApply 之前，顺序不可颠倒：
-//   - flush 成功、commit 失败：重投时判 DecisionApply，重走一遍（幂等，仅多一次写）；
-//   - commit 成功、flush 失败：重投时判 DecisionDuplicate 直接 Ack，
-//     那批 delta 将永久不进 Redis。
+// handleApply 在一次内存写锁内直接应用完整 batch，再推进内存 Cursor。
+// Redis 已退出事件热路径；进程崩溃后由最近一次周期快照近似恢复。
 func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	prepared, err := svc.cache.prepareBatch(ctx.modelName, workerKeyFromCursor(ctx.key), ctx.batch)
-	if err != nil {
+	model := svc.cache.getOrCreateModel(ctx.modelKey)
+	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
+	if err := svc.cache.applyBatchDirectLocked(workerKeyFromCursor(ctx.key), ctx.batch, state); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
-	delta := prepared.delta
-	delta.SeqHi = evaluation.Sequence
-	delta.CursorState = cursor.StateHealthy.String()
-	if err := svc.flush(ctx, delta); err != nil {
-		return events.Result{Disposition: events.Retry, Err: err}
-	}
-	svc.cache.publishBatch(ctx.modelName, workerKeyFromCursor(ctx.key), prepared)
 	if err := svc.cursors.CommitApply(evaluation); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
@@ -231,46 +247,13 @@ func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation)
 }
 
 // handleSynthetic 应用 sequence=0 的合成事件，但不推进任何 Cursor。
-// 它依旧修改了内存，因此同样必须持久化。
 func (svc *Service) handleSynthetic(ctx handleContext) events.Result {
-	prepared, err := svc.cache.prepareBatch(ctx.modelName, workerKeyFromCursor(ctx.key), ctx.batch)
-	if err != nil {
+	model := svc.cache.getOrCreateModel(ctx.modelKey)
+	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
+	if err := svc.cache.applyBatchDirectLocked(workerKeyFromCursor(ctx.key), ctx.batch, state); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
-	delta := prepared.delta
-	// 合成事件不参与连续序列，不能把 0 写成持久化的 SeqHi，否则恢复后会把它
-	// 当成可信基线。此处沿用当前已提交的游标快照。
-	snapshot := svc.cursors.Snapshot(ctx.key)
-	delta.SeqHi = snapshot.LastSequence
-	delta.CursorState = snapshot.State.String()
-	if err := svc.flush(ctx, delta); err != nil {
-		return events.Result{Disposition: events.Retry, Err: err}
-	}
-	svc.cache.publishBatch(ctx.modelName, workerKeyFromCursor(ctx.key), prepared)
 	return events.Result{Disposition: events.Ack}
-}
-
-// flush 把内存变更同步落到 Redis。
-//
-// 这是核心不变量 C ≤ R 的实现点：Consumer 使用 ManualMark，仅在 Handle 返回
-// Ack/明确 Drop 后才标记 offset。因为 offset 一旦推进就无法回退，所以必须先把
-// 数据钉在 Redis 里；若处理期间失租，则返回 Retry 且不提交 offset。
-func (svc *Service) flush(ctx handleContext, delta StagedDelta) error {
-	if svc.sink == nil {
-		return nil
-	}
-	if !ctx.isLeader {
-		return ErrLeaderLeaseLost
-	}
-	if err := svc.sink.Flush(delta); err != nil {
-		slog.Error("persist kv delta to redis failed",
-			"instance", ctx.message.InstanceName,
-			"attn_dp_rank", ctx.batch.AttnDpRank,
-			"sequence", ctx.message.Sequence,
-			"err", err)
-		return err
-	}
-	return nil
 }
 
 // handleApplyError 将不可重试的 Layer D 数据错误转换为 Stale + Drop；
@@ -288,23 +271,173 @@ func (svc *Service) handleApplyError(ctx handleContext, err error) events.Result
 	return events.Result{Disposition: events.Retry, Err: err}
 }
 
-// clearRank 清理当前实例/rank 的全部 medium placement。清理并持久化成功后调用方才可
-// CommitClearBarrier，将该流恢复为 Healthy。
-func (svc *Service) clearRank(key cursor.Key) (StagedDelta, error) {
-	model := svc.cache.getOrCreateModel(key.ModelName)
-	svc.cache.publishClear(workerKeyFromCursor(key), model)
-	return StagedDelta{}, nil
-}
-
-func (svc *Service) stageClearRank(key cursor.Key) (StagedDelta, error) {
-	return svc.cache.StageClearRank(key.ModelName, workerKeyFromCursor(key))
-}
-
 func workerKeyFromCursor(key cursor.Key) WorkerKey {
-	return WorkerKey{InstanceName: key.InstanceName, AttnDPRank: key.AttnDPRank}
+	return WorkerKey{PodIP: key.PodIP, RankID: key.RankID}
 }
 
-// MatchPrefix 查询每个 worker/rank 对请求累计 PrefixHash 序列的最长连续命中。
+// MatchPrefix 返回每个 worker/rank 对请求 PrefixHash 序列的最长连续命中。
 func (svc *Service) MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult {
 	return svc.cache.MatchPrefix(modelName, hashes)
+}
+
+// queryConcurrency 是 MatchPrefixByRole 并行执行二分查找的协程数。
+// 5 个协程足够覆盖常见模型规模，避免为小模型也拉起过多 goroutine。
+const queryConcurrency = 5
+
+// MatchPrefixByRole 按角色查询候选 Worker 的 KV Cache 精准命中。
+//
+// 行为约定：
+//   - modelName 必须存在：按 (ModelName, Role) 找不到任何模型分片时返回
+//     ErrModelNotFound，便于调用方区分「模型尚未注册」与「命中为零」。
+//   - role 未指定（ScheduleRoleUnspecified）时同时遍历 PD 与 Prefill 两个分片，
+//     覆盖 PD 分离场景下调度器不预先区分角色的情况。
+//   - candidates 非空时按 (PodIP, RankID) 精确查找对应 WorkerState，结果顺序
+//     与 candidates 一致；candidates 为空时枚举模型下全部 worker 返回每个
+//     worker 的命中情况。
+//   - 查询分 5 个 goroutine 并行执行二分查找，单 Worker 读由 WorkerState.mu
+//     保护，无需 lifecycleMu 读锁。
+func (svc *Service) MatchPrefixByRole(modelName string, role ScheduleRole, hashes []PrefixHash, candidates []CacheCandidate) (CacheMatchResult, error) {
+	start := time.Now()
+	if err := validateModelName(modelName); err != nil {
+		return CacheMatchResult{}, err
+	}
+
+	// role 未指定 → 覆盖 PD 与 Prefill 两个分片；否则只查指定角色。
+	var modelKeys []ModelKey
+	if role == ScheduleRoleUnspecified {
+		modelKeys = []ModelKey{
+			{ModelName: modelName, Role: ScheduleRolePD},
+			{ModelName: modelName, Role: ScheduleRolePrefill},
+		}
+	} else {
+		modelKeys = []ModelKey{{ModelName: modelName, Role: role}}
+	}
+
+	var models []*ModelCache
+	for _, key := range modelKeys {
+		if model, ok := svc.cache.findModel(key); ok {
+			models = append(models, model)
+		}
+	}
+	if len(models) == 0 {
+		slog.Info("query cache matches by role",
+			"model", modelName, "role", role,
+			"block_hashes", len(hashes), "candidates", len(candidates),
+			"matched_instances", 0, "elapsed_ms", time.Since(start).Milliseconds())
+		return CacheMatchResult{}, fmt.Errorf("%w: %q", ErrModelNotFound, modelName)
+	}
+
+	// 空 hashes 直接返回：matches 槽位已预填候选信息。
+	if len(hashes) == 0 {
+		matches := make([]CacheMatch, len(candidates))
+		for i, c := range candidates {
+			matches[i] = CacheMatch{PodIP: c.PodIP, RankID: c.RankID}
+		}
+		slog.Info("query cache matches by role",
+			"model", modelName, "role", role,
+			"block_hashes", 0, "candidates", len(candidates),
+			"matched_instances", 0, "elapsed_ms", time.Since(start).Milliseconds())
+		return CacheMatchResult{Matches: matches}, nil
+	}
+
+	type queryTarget struct {
+		state *WorkerState
+		key   WorkerKey
+	}
+
+	var targets []queryTarget
+	matches := make([]CacheMatch, 0, max(len(candidates), len(models)*4))
+	resultIndex := make(map[WorkerKey]int, max(len(candidates), 8))
+
+	if len(candidates) > 0 {
+		// 按候选精确查找：每个候选在命中的模型里取其 WorkerState。
+		for i, c := range candidates {
+			wk := WorkerKey{PodIP: c.PodIP, RankID: c.RankID}
+			if _, exists := resultIndex[wk]; !exists {
+				resultIndex[wk] = i
+				matches = append(matches, CacheMatch{PodIP: c.PodIP, RankID: c.RankID})
+			}
+			for _, model := range models {
+				if state, ok := model.findWorker(wk); ok {
+					targets = append(targets, queryTarget{state: state, key: wk})
+					break
+				}
+			}
+		}
+	} else {
+		// 候选为空：枚举模型下全部 worker，按 (PodIP, RankID) 去重。
+		seen := make(map[WorkerKey]struct{})
+		for _, model := range models {
+			model.workers.Range(func(k, v any) bool {
+				wk := k.(WorkerKey)
+				if _, exists := seen[wk]; exists {
+					return true
+				}
+				seen[wk] = struct{}{}
+				idx := len(matches)
+				matches = append(matches, CacheMatch{PodIP: wk.PodIP, RankID: wk.RankID})
+				resultIndex[wk] = idx
+				targets = append(targets, queryTarget{state: v.(*WorkerState), key: wk})
+				return true
+			})
+		}
+	}
+
+	if len(targets) == 0 {
+		slog.Info("query cache matches by role",
+			"model", modelName, "role", role,
+			"block_hashes", len(hashes), "candidates", len(candidates),
+			"matched_instances", 0, "elapsed_ms", time.Since(start).Milliseconds())
+		return CacheMatchResult{Matches: matches}, nil
+	}
+
+	// 5 个 goroutine 并行执行二分查找。
+	groups := queryConcurrency
+	if groups > len(targets) {
+		groups = len(targets)
+	}
+	if groups < 1 {
+		groups = 1
+	}
+
+	matched := make([]int, len(targets))
+	var wg sync.WaitGroup
+	for i := 0; i < groups; i++ {
+		lo, hi := i*len(targets)/groups, (i+1)*len(targets)/groups
+		wg.Add(1)
+		go func(slice []queryTarget, base int) {
+			defer wg.Done()
+			for j, t := range slice {
+				matchedCount, _ := longestPrefixMatch(t.state, hashes)
+				matched[base+j] = matchedCount
+			}
+		}(targets[lo:hi], lo)
+	}
+	wg.Wait()
+
+	total := len(hashes)
+	anyHit := false
+	for i, t := range targets {
+		idx, ok := resultIndex[t.key]
+		if !ok {
+			continue
+		}
+		if matched[i] > matches[idx].MatchedBlocks {
+			matches[idx].MatchedBlocks = matched[i]
+			matches[idx].HitRate = float64(matched[i]) / float64(total)
+		}
+		if matched[i] > 0 {
+			anyHit = true
+		}
+	}
+
+	matchedInstances := 0
+	if anyHit {
+		matchedInstances = 1
+	}
+	slog.Info("query cache matches by role",
+		"model", modelName, "role", role,
+		"block_hashes", len(hashes), "candidates", len(candidates),
+		"matched_instances", matchedInstances, "elapsed_ms", time.Since(start).Milliseconds())
+	return CacheMatchResult{Matches: matches}, nil
 }

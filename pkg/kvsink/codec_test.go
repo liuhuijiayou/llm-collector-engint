@@ -7,7 +7,7 @@ import (
 )
 
 func TestPlacementFieldRoundTrip(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 3}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 3}
 
 	field, err := placementField(worker, "GPU")
 	if err != nil {
@@ -32,8 +32,8 @@ func TestPlacementFieldRejectsSeparator(t *testing.T) {
 		worker kvcache.WorkerKey
 		medium string
 	}{
-		{"instance", kvcache.WorkerKey{InstanceName: "bad|name"}, "GPU"},
-		{"medium", kvcache.WorkerKey{InstanceName: "engine-1"}, "bad|medium"},
+		{"instance", kvcache.WorkerKey{PodIP: "bad|name"}, "GPU"},
+		{"medium", kvcache.WorkerKey{PodIP: "engine-1"}, "bad|medium"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := placementField(tc.worker, tc.medium); err == nil {
@@ -49,7 +49,7 @@ func TestMetaFieldNamespaceIsDisjointFromPlacements(t *testing.T) {
 	if !isMetaField(parentField) {
 		t.Fatalf("%q must be recognized as meta field", parentField)
 	}
-	field, err := placementField(kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}, "GPU")
+	field, err := placementField(kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}, "GPU")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestDecodeParentRejectsMalformedValue(t *testing.T) {
 }
 
 func TestWorkerMemberRoundTrip(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 7}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 7}
 
 	member, err := workerMember(worker)
 	if err != nil {
@@ -128,7 +128,7 @@ func TestParseWorkerMemberUsesLastSeparator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.InstanceName != "engine-1-rank" || got.AttnDPRank != 2 {
+	if got.PodIP != "engine-1-rank" || got.RankID != 2 {
 		t.Fatalf("parsed=%+v", got)
 	}
 }
@@ -177,7 +177,7 @@ func TestDecodeCursorRejectsMalformed(t *testing.T) {
 
 func TestKeyspaceLayout(t *testing.T) {
 	keys := newKeyspace("lucario-dev-")
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 
 	for _, tc := range []struct{ got, want string }{
 		{keys.node(testModelName, 101), "lucario-dev-kv:model:bW9kZWwtYQ:node:101"},

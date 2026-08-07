@@ -30,7 +30,7 @@ func newTestSink(t *testing.T) (*Sink, *miniredis.Miniredis) {
 }
 
 func testWorker() kvcache.WorkerKey {
-	return kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	return kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 }
 
 func TestFlushWritesNodeWorkerAndRegistry(t *testing.T) {
@@ -138,7 +138,7 @@ func TestFlushDropRemovesFieldAndReverseIndex(t *testing.T) {
 func TestFlushDropKeepsNodeWhenOtherWorkerRemains(t *testing.T) {
 	sink, server := newTestSink(t)
 	workerA := testWorker()
-	workerB := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 1}
+	workerB := kvcache.WorkerKey{PodIP: "engine-2", RankID: 1}
 
 	for _, worker := range []kvcache.WorkerKey{workerA, workerB} {
 		delta := kvcache.StagedDelta{ModelName: testModelName,
@@ -352,7 +352,7 @@ func TestFlushBusinessFailureDoesNotAdvanceCursor(t *testing.T) {
 func TestFlushRejectsSeparatorInInstanceName(t *testing.T) {
 	sink, _ := newTestSink(t)
 	delta := kvcache.StagedDelta{ModelName: testModelName,
-		Worker: kvcache.WorkerKey{InstanceName: "bad|name"},
+		Worker: kvcache.WorkerKey{PodIP: "bad|name"},
 		Puts:   []kvcache.PlacementPut{{Hash: 1, Medium: "GPU", UpdatedAt: time.Unix(1, 0)}},
 	}
 	if err := sink.Flush(delta); err == nil {
@@ -389,7 +389,7 @@ func TestShardIndexIsStableAndBounded(t *testing.T) {
 		t.Fatalf("shardIndex=%d out of range", first)
 	}
 	// 不同 rank 必须能落到不同分片（否则同实例多 rank 会互相阻塞）。
-	other := kvcache.WorkerKey{InstanceName: worker.InstanceName, AttnDPRank: 1}
+	other := kvcache.WorkerKey{RankID: worker.RankID + 1, PodIP: worker.PodIP}
 	if shardIndex(testModelName, worker, 8) == shardIndex(testModelName, other, 8) {
 		t.Log("note: rank 0 and 1 collided on the same shard; acceptable but reduces parallelism")
 	}

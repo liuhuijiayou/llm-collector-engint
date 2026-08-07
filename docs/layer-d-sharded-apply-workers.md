@@ -1,10 +1,18 @@
 # Layer D：PrefixHash 内存索引设计方案
 
+> **当前状态（2026-08-06）**：写入和 Clear 已迁移为
+> `(ModelName, Role) → WorkerKey → PrefixHash` 的 Worker 私有索引；每个 WorkerState
+> 使用独立 RWMutex，已删除 WorkerKey 事务条带、共享 PrefixHash 正向索引分片和
+> WorkerKey 反向索引分片。本文后续的共享正反向索引与分片章节仅作为历史设计记录。
+> `MatchPrefix` 查询算法仍固定返回空结果，后续将基于候选 Worker 逐个读取其私有
+> PrefixHash map 的语义重新实现。
+
 ## 1. 文档目标
 
 本文设计 Lucario 的 Layer D 首版实现。
 
-Layer D 位于 Sequence Cursor（Layer C）之后，负责将 Layer C 判定为可信、连续且未重复的 KV 事件同步应用到内存索引，并向查询侧提供最长连续前缀匹配能力。
+Layer D 位于 Sequence Cursor（Layer C）之后，负责将事件同步应用到内存索引；
+本文原先还描述了最长连续前缀匹配，但该查询能力当前已经置空。
 
 首版遵循以下原则：
 
@@ -970,7 +978,9 @@ Generation / EngineRunID
 - Clear 只作用于当前 rank；
 - Clear 之后不应继续发送旧进程事件。
 
-其中最后一点在没有 Generation 时无法完全验证，只能依赖 Layer C Gap/Stale 安全降级。
+其中最后一点在没有 Generation 时无法完全验证。Sequence 回退会与 Kafka 旧消息
+重放混淆，Layer C 的向前 Gap 告警无法可靠识别这种情况，因此仍需 Clear Barrier
+或显式 Generation。
 
 ---
 

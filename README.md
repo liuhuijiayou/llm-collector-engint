@@ -52,7 +52,7 @@ discovery_k8s:
 
 - 只有持有 leader lease 的副本恢复 Redis snapshot、启动固定 group 的 Kafka consumer，并开放 HTTP/gRPC 服务。
 - KV 和 EngineMetrics 共用 Kafka consumer；EngineMetrics 当前快照保存在 leader 内存，历史数据写入 Redis。
-- Kafka 使用手动提交：处理成功或不可重试的协议错误才推进 offset，Redis 等临时失败会阻塞当前 partition 并持续重试。
+- Kafka 使用框架自动提交：业务回调成功后只标记 offset，由后台周期提交；临时内存失败会阻塞当前 partition 并持续重试。
 - 失去 leader lease 会停止当前进程的服务流程，接任 leader 从相同 consumer group 的已提交 offset 继续。
 - 收到 SIGINT/SIGTERM 后立即清除健康、服务和 leader 状态；Kafka、KESS、HTTP、elector 和 Discovery 并行停止，KESS 优先 graceful stop，随后关闭 Redis，全部共用一个 10 秒停机期限，超时后强制退出。
 

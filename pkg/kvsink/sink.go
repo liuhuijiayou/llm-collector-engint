@@ -187,8 +187,8 @@ func shardIndex(modelName string, worker kvcache.WorkerKey, shards int) int {
 	hasher := fnv.New32a()
 	_, _ = hasher.Write([]byte(modelName))
 	_, _ = hasher.Write([]byte{0})
-	_, _ = hasher.Write([]byte(worker.InstanceName))
-	_, _ = hasher.Write([]byte{byte(worker.AttnDPRank), byte(worker.AttnDPRank >> 8)})
+	_, _ = hasher.Write([]byte(worker.PodIP))
+	_, _ = hasher.Write([]byte{byte(worker.RankID), byte(worker.RankID >> 8)})
 	return int(hasher.Sum32() % uint32(shards))
 }
 
@@ -210,8 +210,8 @@ func (s *Sink) flushWithRetry(delta kvcache.StagedDelta) error {
 		}
 		lastErr = err
 		slog.Error("flush kv delta to redis failed",
-			"instance", delta.Worker.InstanceName,
-			"attn_dp_rank", delta.Worker.AttnDPRank,
+			"pod_ip", delta.Worker.PodIP,
+			"rank_id", delta.Worker.RankID,
 			"attempt", attempt+1,
 			"err", err)
 	}
