@@ -43,16 +43,16 @@ type redisLeaseBackend struct {
 }
 
 func (b redisLeaseBackend) acquire(key, token string, lease time.Duration) (bool, error) {
-	return b.client.Commands().SetNX(key, token, lease).Result()
+	return b.client.GetClient().SetNX(key, token, lease).Result()
 }
 
 func (b redisLeaseBackend) renew(key, token string, lease time.Duration) (bool, error) {
-	result, err := b.client.Commands().Eval(renewScript, []string{key}, token, lease.Milliseconds()).Int64()
+	result, err := b.client.GetClient().Eval(renewScript, []string{key}, token, lease.Milliseconds()).Int64()
 	return result == 1, err
 }
 
 func (b redisLeaseBackend) release(key, token string) error {
-	_, err := b.client.Commands().Eval(releaseScript, []string{key}, token).Int64()
+	_, err := b.client.GetClient().Eval(releaseScript, []string{key}, token).Int64()
 	return err
 }
 

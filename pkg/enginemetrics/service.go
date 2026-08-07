@@ -330,7 +330,7 @@ func (svc *Service) store(snapshot Snapshot, now time.Time) error {
 	model := snapshot.Instance.ModelName
 	indexKey := modelIndexKey(model)
 	member := fmt.Sprintf("%s/%s/%d", snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs)
-	_, err = svc.commands.TxPipelined(func(pipe goredis.Pipeliner) error {
+	_, err = svc.commands.Pipelined(func(pipe goredis.Pipeliner) error {
 		pipe.Set(dataKey(model, snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs), payload, dataTTL)
 		pipe.ZAdd(indexKey, &goredis.Z{Score: float64(observedMs), Member: member})
 		pipe.ZRemRangeByScore(indexKey, "0", "("+strconv.FormatInt(now.Add(-svc.retention).UnixMilli(), 10))
