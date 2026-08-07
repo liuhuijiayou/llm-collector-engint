@@ -31,6 +31,7 @@ import (
 )
 
 const (
+	bizDef              = "public"
 	shutdownTimeout     = 10 * time.Second
 	startupTimeout      = time.Minute
 	startupPollInterval = 10 * time.Millisecond
@@ -227,7 +228,7 @@ func run() error {
 		default:
 		}
 	}
-	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.Bizdef,
+	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, bizDef,
 		func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
 	if err != nil {
 		return fmt.Errorf("create Kafka consumer: %w", err)
@@ -237,7 +238,7 @@ func run() error {
 	}
 	rpcServer, err = kess.NewRPCServer(
 		kess.WithServiceName(serviceName),
-		kess.WithBizdef("public"),
+		kess.WithBizdef(bizDef),
 		kess.WithPort(cfg.GRPCPort),
 		kess.WithUnaryServerInterceptor(grpcAPI.UnaryInterceptor),
 	)

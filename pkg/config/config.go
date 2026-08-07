@@ -15,12 +15,7 @@ import (
 )
 
 type Runtime struct {
-	Bizdef          string `json:"bizdef"`
-	KESSServiceName string `json:"kess_service_name"`
-	KafkaTopic      string `json:"kafka_topic"`
-	// KafkaPartitionCount is accepted for Kconf compatibility. Layer A no longer
-	// needs a configured count after removal of the catch-up progress tracker.
-	KafkaPartitionCount           int               `json:"kafka_partition_count"`
+	KafkaTopic                    string            `json:"kafka_topic"`
 	RedisResource                 string            `json:"redis_resource"`
 	EngineMetricsRetentionSeconds int               `json:"engine_metrics_retention_seconds"`
 	LeaderLeaseSeconds            int               `json:"leader_lease_seconds"`
