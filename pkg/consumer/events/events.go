@@ -34,6 +34,20 @@ const (
 	Drop
 )
 
+// String 返回便于日志可读的稳定名称。仅用于诊断/测试日志。
+func (d Disposition) String() string {
+	switch d {
+	case Ack:
+		return "ack"
+	case Retry:
+		return "retry"
+	case Drop:
+		return "drop"
+	default:
+		return fmt.Sprintf("unknown(%d)", d)
+	}
+}
+
 // Result 是一次 handler 调用的结论，Err 用于日志与可观测，不用于控制流。
 type Result struct {
 	Disposition Disposition

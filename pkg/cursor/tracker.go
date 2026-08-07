@@ -86,6 +86,31 @@ const (
 	DecisionBaseline
 )
 
+// String 返回便于日志可读的稳定名称。仅用于诊断/测试日志，不参与持久化
+// （持久化使用 State.String 而非 Decision.String）。
+func (d Decision) String() string {
+	switch d {
+	case DecisionApply:
+		return "apply"
+	case DecisionDuplicate:
+		return "duplicate"
+	case DecisionGap:
+		return "gap"
+	case DecisionStale:
+		return "stale"
+	case DecisionClearBarrier:
+		return "clear_barrier"
+	case DecisionInvalidClearBarrier:
+		return "invalid_clear_barrier"
+	case DecisionSynthetic:
+		return "synthetic"
+	case DecisionBaseline:
+		return "baseline"
+	default:
+		return fmt.Sprintf("unknown(%d)", d)
+	}
+}
+
 // Evaluation contains a cursor decision and gap details for observability.
 type Evaluation struct {
 	Key          Key
