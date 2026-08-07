@@ -45,7 +45,7 @@ func main() {
 }
 
 func run() error {
-	logger, logFile, err := newLogger()
+	logger, logFile, logLevel, err := newLogger()
 	if err != nil {
 		return fmt.Errorf("create logger: %w", err)
 	}
@@ -160,6 +160,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	logLevel.Set(cfg.SlogLevel())
 	if err := startupCtx.Err(); err != nil {
 		return fmt.Errorf("service startup: %w", err)
 	}
@@ -469,10 +470,10 @@ func newHTTPServer(handler http.Handler) *http.Server {
 	}
 }
 
-func newLogger() (*slog.Logger, *lumberjack.Logger, error) {
+func newLogger() (*slog.Logger, *lumberjack.Logger, *slog.LevelVar, error) {
 	filename, err := logFilename(os.Getenv("MY_POD_NAME"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	writer := &lumberjack.Logger{
 		Filename:   filename,
@@ -480,7 +481,8 @@ func newLogger() (*slog.Logger, *lumberjack.Logger, error) {
 		MaxBackups: 10,
 		LocalTime:  true,
 	}
-	return slog.New(slog.NewJSONHandler(writer, nil)), writer, nil
+	var level slog.LevelVar
+	return slog.New(slog.NewJSONHandler(writer, &slog.HandlerOptions{Level: &level})), writer, &level, nil
 }
 
 func logFilename(pod string) (string, error) {

@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -40,6 +41,8 @@ type Runtime struct {
 	// Layer F：Recovery。启动时从最近完整 generation 恢复内存账本。
 	RecoveryEnabled        *bool `json:"recovery_enabled"`
 	RecoveryTimeoutSeconds int   `json:"recovery_timeout_seconds"`
+
+	LogLevel string `json:"log_level"`
 
 	HTTPPort int `json:"-"`
 	GRPCPort int `json:"-"`
@@ -180,6 +183,14 @@ func (c Runtime) RecoveryTimeout() time.Duration {
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
 func (c Runtime) Renew() time.Duration { return time.Duration(c.LeaderRenewSeconds) * time.Second }
+
+func (c Runtime) SlogLevel() slog.Level {
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(c.LogLevel)); err != nil {
+		return slog.LevelInfo
+	}
+	return level
+}
 func (c Runtime) MetricsRetention() time.Duration {
 	return time.Duration(c.EngineMetricsRetentionSeconds) * time.Second
 }
