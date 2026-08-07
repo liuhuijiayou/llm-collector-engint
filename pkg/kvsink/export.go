@@ -71,7 +71,7 @@ func MetaFieldCount() int { return metaFieldCount }
 // DecodeParent 解析 __parent 的值。空串表示根节点。
 //
 // 根节点与「父 hash 恰好为 0」必须可区分：PrefixHash 底层是 int64，0 是合法
-// 取值，而 query.go 的链式校验依赖 *ParentHash == 上一个 hash。
+// 取值，保证旧 snapshot codec 对 ParentHash 的往返兼容。
 func DecodeParent(value string) (*kvcache.PrefixHash, error) { return decodeParent(value) }
 
 // DecodeTimestamp 解析 placement 的 Unix 秒时间戳。

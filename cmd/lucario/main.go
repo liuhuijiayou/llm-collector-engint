@@ -23,8 +23,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvrecover"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvsink"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvsnapshot"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/leader"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/kess"
@@ -69,6 +68,7 @@ func run() error {
 		electorStarted    bool
 		electorDone       bool
 		leaderDeadline    atomic.Pointer[time.Time]
+		snapshotRunner    *kvsnapshot.Runner
 		leaderStateMu     sync.Mutex
 		stopping          bool
 	)
@@ -134,6 +134,13 @@ func run() error {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
+			if snapshotRunner != nil {
+				finalCtx, stopFinal := context.WithTimeout(shutdownCtx, 2*time.Second)
+				if err := snapshotRunner.SaveNow(finalCtx); err != nil && !errors.Is(err, kvsnapshot.ErrSnapshotInProgress) {
+					slog.Warn("final KV snapshot failed", "error", err)
+				}
+				stopFinal()
+			}
 			if redisClient != nil {
 				if err := redisClient.Close(); err != nil {
 					slog.Error("close Redis client", "error", err)
@@ -220,7 +227,7 @@ func run() error {
 		default:
 		}
 	}
-	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.KafkaPartitionCount,
+	kafkaConsumer, err = consumer.New(cfg.KafkaTopic, group, cfg.Bizdef,
 		func() bool { return leaderActive(&leaderDeadline) }, kvService, metricsService)
 	if err != nil {
 		return fmt.Errorf("create Kafka consumer: %w", err)
@@ -243,8 +250,8 @@ func run() error {
 	grpcAPI.Register(rpcServer.GetGRPCServer())
 
 	// 必须先获得有效 leader lease，才允许启动会推进 Kafka offset 的 Consumer。
-	// 否则选主窗口中的消息只会修改内存并被 ACK，却因 follower 门控而不写 Redis，
-	// 最终形成“Redis cursor 已推进、snapshot 中间有空洞”的不可恢复状态。
+	// 否则选主窗口中的消息可能修改即将被丢弃的本地内存，且旧 leader 与新 leader
+	// 可能同时处理相同 Consumer Group 的消息。
 	electorErr = make(chan error, 1)
 	go func() {
 		slog.Info("lucario waiting for leader lease", "leader_key", leader.RedisKey)
@@ -263,11 +270,14 @@ func run() error {
 		return fmt.Errorf("wait for initial leader lease: %w", startupCtx.Err())
 	}
 
-	// 获得 lease 后、Kafka consumer 启动前恢复内存账本与游标。等待选主的副本
-	// 不预加载可能已经过期的 snapshot；真正成为 leader 的副本总是读取最新快照。
-	recovery, err := setupRecovery(startupCtx, cfg, redisClient, kvService)
+	// 获得 lease 后、Kafka consumer 启动前加载最近一次完整 checkpoint。快照是
+	// best-effort；缺失或 Redis 暂时不可用时允许从空 Cache 启动。
+	snapshotRunner, err = setupKVSnapshot(startupCtx, cfg, redisClient, kvService)
 	if err != nil {
 		return fmt.Errorf("recover kv snapshot: %w", err)
+	}
+	if snapshotRunner != nil {
+		go snapshotRunner.Run(ctx)
 	}
 	if err := startupCtx.Err(); err != nil {
 		return fmt.Errorf("service startup: %w", err)
@@ -280,29 +290,6 @@ func run() error {
 	go func() { consumerErr <- kafkaConsumer.Start() }()
 	<-kafkaConsumer.Started()
 	slog.Info("lucario Kafka consumer starting", "topic", cfg.KafkaTopic, "group", group)
-	// Layer F Phase 2→3：后台等待 Kafka 重放追平。HTTP/KESS 可以先完成
-	// 监听和注册，但在 catch-up 成功前必须保持 inactive/not-ready，避免对外
-	// 提供尚未追平的 snapshot。追平判定用消息时间水位而非 offset lag，
-	// 因为 fwkafka 不暴露 HighWaterMarkOffset。
-	catchUpDone := make(chan error, 1)
-	stopCatchUp := func() {}
-	if recovery != nil {
-		var catchUpCtx context.Context
-		catchUpCtx, stopCatchUp = context.WithTimeout(ctx, cfg.RecoveryTimeout())
-		// waitForServing 或后续任一启动步骤都可能提前返回；无论走哪条路径，
-		// 都要释放 WithTimeout 持有的 timer，并唤醒仍在等待的 catch-up goroutine。
-		defer stopCatchUp()
-		go func() {
-			err := recovery.WaitForCatchUp(catchUpCtx, kafkaConsumer)
-			if err != nil {
-				err = fmt.Errorf("kv catch-up failed: phase=%s stats=%+v: %w",
-					recovery.Phase(), recovery.Stats(), err)
-			}
-			catchUpDone <- err
-		}()
-	} else {
-		catchUpDone <- nil
-	}
 	kessErr = make(chan error, 1)
 	go func() { kessErr <- rpcServer.Start() }()
 	slog.Info("lucario KESS gRPC server starting", "http_port", cfg.HTTPPort, "grpc_port", cfg.GRPCPort)
@@ -314,17 +301,7 @@ func run() error {
 		runErr = nil
 	}
 	if runErr == nil && !startupCanceled {
-		var catchUpKESSDone, catchUpElectorDone bool
-		catchUpKESSDone, catchUpElectorDone, runErr = waitForRecoveryReady(
-			ctx, catchUpDone, leaderLost, httpErr, consumerErr, kessErr, electorErr)
-		kessDone = kessDone || catchUpKESSDone
-		electorDone = electorDone || catchUpElectorDone
-		stopCatchUp()
-	}
-	if runErr == nil && !startupCanceled {
-		if recovery != nil && !recovery.Ready() {
-			runErr = fmt.Errorf("kv catch-up completed without entering ready phase: phase=%s", recovery.Phase())
-		} else if !leaderActive(&leaderDeadline) {
+		if !leaderActive(&leaderDeadline) {
 			runErr = fmt.Errorf("leader lease lost before service activation")
 		}
 	}
@@ -353,88 +330,35 @@ func run() error {
 	return runErr
 }
 
-// waitForRecoveryReady 在 API 保持 inactive/not-ready 时等待 Kafka catch-up。
-// 等待期间任一核心组件退出或 leader lease 丢失都必须终止启动。
-// 两个 bool 表示对应的 done channel 已被消费，供关闭流程避免重复等待。
-func waitForRecoveryReady(
-	ctx context.Context,
-	catchUpDone <-chan error,
-	leaderLost <-chan struct{},
-	httpDone, consumerDone, kessDone, electorDone <-chan error,
-) (bool, bool, error) {
-	select {
-	case err := <-catchUpDone:
-		if err != nil {
-			return false, false, err
-		}
-		return false, false, nil
-	case <-leaderLost:
-		return false, false, fmt.Errorf("leader lease lost during kv catch-up")
-	case err := <-httpDone:
-		return false, false, stoppedError("HTTP server during kv catch-up", err)
-	case err := <-consumerDone:
-		return false, false, stoppedError("Kafka consumer during kv catch-up", err)
-	case err := <-kessDone:
-		return true, false, stoppedError("KESS gRPC server during kv catch-up", err)
-	case err := <-electorDone:
-		return false, true, stoppedError("leader elector during kv catch-up", err)
-	case <-ctx.Done():
-		return false, false, fmt.Errorf("wait for kv catch-up: %w", ctx.Err())
-	}
-}
-
-// setupRecovery 装配 Layer E（Redis Sink）与 Layer F（Recovery）。
-//
-// 返回的 Coordinator 已完成 Phase 1（snapshot 已回填内存），调用方随后启动
-// Kafka consumer 并等待 Phase 2→3 成功后再对外激活服务。两层均关闭时返回 nil。
-func setupRecovery(ctx context.Context, cfg config.Runtime, redisClient *redis.Client, kvService *kvcache.Service) (*kvrecover.Coordinator, error) {
+// setupKVSnapshot loads the last complete generation and constructs the
+// periodic writer. Redis failures are best-effort and never block Kafka startup.
+func setupKVSnapshot(ctx context.Context, cfg config.Runtime, redisClient *redis.Client, kvService *kvcache.Service) (*kvsnapshot.Runner, error) {
 	if !cfg.SinkEnabled() && !cfg.RecoveryLoadEnabled() {
 		return nil, nil
 	}
 	commands := redisClient.Commands()
-
-	// Layer F 先行：必须在任何写入之前完成，否则会与自己的 snapshot 竞争。
-	var coordinator *kvrecover.Coordinator
+	store, err := kvsnapshot.New(commands, kvsnapshot.Config{
+		Prefix: cfg.RedisSinkPrefix, GenerationTTL: cfg.RedisSnapshotGenerationTTL(),
+	})
+	if err != nil {
+		return nil, err
+	}
 	if cfg.RecoveryLoadEnabled() {
-		loader, err := kvrecover.NewLoader(commands, kvrecover.Config{
-			Prefix:          cfg.RedisSinkPrefix,
-			ScanBatchSize:   cfg.RecoveryScanBatchSize,
-			LoadConcurrency: cfg.RecoveryLoadConcurrency,
-			PipelineDepth:   cfg.RecoveryPipelineDepth,
-		})
-		if err != nil {
-			return nil, err
-		}
-		coordinator, err = kvrecover.NewCoordinator(loader, kvService.Cache(), kvService.Cursors(),
-			kvrecover.CatchUpConfig{
-				Freshness:   cfg.CatchUpFreshness(),
-				IdleTimeout: cfg.CatchUpIdle(),
-			}, nil)
-		if err != nil {
-			return nil, err
-		}
 		loadCtx, stopLoad := context.WithTimeout(ctx, cfg.RecoveryTimeout())
-		defer stopLoad()
-		if err := coordinator.LoadSnapshot(loadCtx); err != nil {
-			return nil, err
-		}
+		store.RecoverApproximate(loadCtx, kvService.Cache())
+		stopLoad()
 	}
-
-	// Layer E 后置：只有恢复完成后才允许写入，避免把空账本刷回 Redis。
-	if cfg.SinkEnabled() {
-		sink, err := kvsink.New(commands, kvsink.Config{
-			Prefix:    cfg.RedisSinkPrefix,
-			Shards:    cfg.RedisSinkShards,
-			MaxRetry:  cfg.RedisSinkMaxRetry,
-			CursorTTL: cfg.RedisCursorTTL(),
-		}, nil)
-		if err != nil {
-			return nil, err
-		}
-		kvService.SetSink(sink)
-		slog.Info("lucario redis sink enabled", "prefix", cfg.RedisSinkPrefix)
+	if !cfg.SinkEnabled() {
+		return nil, nil
 	}
-	return coordinator, nil
+	runner, err := kvsnapshot.NewRunner(store, kvService.Cache(), cfg.RedisSnapshotInterval())
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("periodic KV snapshot enabled", "prefix", cfg.RedisSinkPrefix,
+		"interval", cfg.RedisSnapshotInterval(),
+		"generation_ttl", cfg.RedisSnapshotGenerationTTL())
+	return runner, nil
 }
 
 func waitForServing(ctx context.Context, kessStopped func() bool, httpDone, consumerDone, kessDone <-chan error) (bool, error) {

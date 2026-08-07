@@ -120,13 +120,20 @@ Layer B 采用整批严格解码：数组长度错误、字段类型错误、未
 
 ## 6. Consumer 提交行为
 
-Consumer 使用 `ManualCommit + ManualMark`：
+Consumer 使用 Kafka 框架的自动 Mark 与后台周期 Commit，不再逐消息同步提交：
 
 | 处理结论 | 行为 |
 | --- | --- |
-| `Ack` | 再次确认 lease 有效，然后 Mark 并同步 Commit |
-| `Retry` | 100ms 起指数退避，最大 5s；持续重试同一消息，不提交 offset |
-| `Drop` | 记录不可重试协议或数据错误；确认 lease 后提交 offset |
-| handler panic / 未知 disposition / 失租 | 不提交 offset，交给下一任 leader 重放 |
+| KV 入队成功 | 再次确认 lease 有效，回调正常返回；框架 Mark，后台周期 Commit |
+| KV Actor Retry | 当前 InstanceName 内有限重试；耗尽后记录并继续后续任务，offset 不回退 |
+| 同步路径 `Ack` | 回调正常返回；框架 Mark，后台周期 Commit |
+| 同步路径 `Retry` | 100ms 起指数退避，最大 5s；持续重试同一消息，不提交 offset |
+| `Drop` | 记录不可重试协议或数据错误；确认 lease 后正常返回并进入自动提交 |
+| handler panic | 转换成 Retry，停留在当前消息 |
+| 未知 disposition / 失租 / shutdown abort | 回调非正常退出，阻止框架 Mark |
 
-同一 partition 内按 Kafka 顺序同步处理；不同 partition 可并发进入 Consumer callback。KV Service 当前通过全局 `mutationMu` 串行化实际变更链路。
+同一 partition 的 callback 仍按 Kafka 顺序接收消息，但 KV callback 在任务进入
+对应 InstanceName Actor 后即可返回，因此同一 partition 中不同实例可以并发执行。
+同一 InstanceName（包括它的不同 AttnDPRank）在 Actor 内保持串行。KV Service
+通过每个 WorkerState 的独立锁保持单流 Cursor/Cache 事务顺序；不同 Worker
+写入各自私有的 PrefixHash map，避免固定条带和共享 PrefixNode 的锁竞争。

@@ -23,7 +23,7 @@ func nodeWith(hash kvcache.PrefixHash, parent *kvcache.PrefixHash, workers ...kv
 // 节点上有 placement 但反向索引缺失时，必须补齐——否则 Cache.Restore 的
 // 不变量校验会失败，整个进程起不来。
 func TestReconcileRepairsMissingReverseIndex(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{101: nodeWith(101, nil, worker)}
 	workerHashes := map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}{}
 	report := newReport()
@@ -43,7 +43,7 @@ func TestReconcileRepairsMissingReverseIndex(t *testing.T) {
 
 // 反向索引指向不存在的节点时必须剔除。
 func TestReconcileDropsDanglingReverseIndex(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{}
 	workerHashes := map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}{worker: {999: {}}}
 	report := newReport()
@@ -60,8 +60,8 @@ func TestReconcileDropsDanglingReverseIndex(t *testing.T) {
 
 // 反向索引含 hash，但节点上没有该 worker 的 placement（属于另一个 worker）。
 func TestReconcileDropsReverseIndexForForeignNode(t *testing.T) {
-	owner := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
-	stranger := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 0}
+	owner := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
+	stranger := kvcache.WorkerKey{PodIP: "engine-2", RankID: 0}
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{101: nodeWith(101, nil, owner)}
 	workerHashes := map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}{
 		owner:    {101: {}},
@@ -81,7 +81,7 @@ func TestReconcileDropsReverseIndexForForeignNode(t *testing.T) {
 
 // 父节点缺失可能是合法的部分删除；应保留 parent，只记录观测数据。
 func TestReconcileKeepsNodeWithDanglingParent(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	missing := kvcache.PrefixHash(999)
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{101: nodeWith(101, &missing, worker)}
 	workerHashes := map[kvcache.WorkerKey]map[kvcache.PrefixHash]struct{}{worker: {101: {}}}
@@ -102,7 +102,7 @@ func TestReconcileKeepsNodeWithDanglingParent(t *testing.T) {
 
 // 父节点存在时不得改动 parent。
 func TestReconcileKeepsValidParentChain(t *testing.T) {
-	worker := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
+	worker := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
 	parent := kvcache.PrefixHash(101)
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{
 		101: nodeWith(101, nil, worker),
@@ -124,8 +124,8 @@ func TestReconcileKeepsValidParentChain(t *testing.T) {
 // 修复后的 snapshot 必须始终能通过 Restore 的不变量校验，
 // 这是 reconcile 存在的根本目的。
 func TestReconcileAlwaysYieldsRestorableSnapshot(t *testing.T) {
-	workerA := kvcache.WorkerKey{InstanceName: "engine-1", AttnDPRank: 0}
-	workerB := kvcache.WorkerKey{InstanceName: "engine-2", AttnDPRank: 1}
+	workerA := kvcache.WorkerKey{PodIP: "engine-1", RankID: 0}
+	workerB := kvcache.WorkerKey{PodIP: "engine-2", RankID: 1}
 	missing := kvcache.PrefixHash(777)
 
 	nodes := map[kvcache.PrefixHash]*kvcache.PrefixNode{

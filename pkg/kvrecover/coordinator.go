@@ -154,9 +154,8 @@ func (c *Coordinator) LoadSnapshot(ctx context.Context) error {
 			return fmt.Errorf("restore cache model %q: %w", modelName, err)
 		}
 	}
-	// 游标必须与账本一起恢复：否则重放的第一条消息会命中
-	// StateUninitialized 分支被判成 Gap 并标记 Stale，之后所有增量都被忽略，
-	// 内存里躺着恢复来的数据却永不更新。
+	// 游标必须与账本一起恢复：否则 Redis 已经完成但 Kafka 尚未提交的旧消息会
+	// 被误当作新的 best-effort 基线重新应用，失去 Sequence 去重水位。
 	if err := c.cursors.Restore(result.Cursors); err != nil {
 		return fmt.Errorf("restore cursors: %w", err)
 	}

@@ -7,6 +7,10 @@ option go_package = "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/
 service LucarioService {
   rpc GetCurrentEngineMetrics(GetCurrentEngineMetricsRequest)
       returns (GetCurrentEngineMetricsResponse);
+
+  // 查询候选 Worker 的 KV Cache 精准命中情况。
+  rpc QueryCacheMatches(QueryCacheMatchesRequest)
+      returns (QueryCacheMatchesResponse);
 }
 
 message GetCurrentEngineMetricsRequest {
@@ -21,4 +25,98 @@ message GetCurrentEngineMetricsResponse {
 message EngineMetricsInstance {
   string address = 1;
   optional double load1 = 2;
+}
+
+// 查询候选 Worker 的 KV Cache 命中情况。
+message QueryCacheMatchesRequest {
+  // 请求唯一标识。
+  string request_id = 1;
+
+  // 模型服务名称。
+  string model_service = 2;
+
+  // 请求所属 App ID。
+  string app_id = 3;
+
+  // 查询的 Worker 角色。
+  ScheduleRole role = 4;
+
+  // 请求按照 SGLang Page Size 计算得到的前缀 Block Hash。
+  repeated uint64 block_hashes = 5;
+
+  // 请求 Token 总数。
+  int32 token_count = 6;
+
+  // 参与本次命中查询的候选 Worker。
+  repeated CacheCandidate candidates = 7;
+}
+
+// KV Cache 查询候选 Worker。
+message CacheCandidate {
+  // Worker 所在 Pod 的 IP。
+  string pod_ip = 1;
+
+  // Worker 的 attention data-parallel rank 标识。
+  int32 rank_id = 2;
+}
+
+// KV Cache 命中查询响应。
+message QueryCacheMatchesResponse {
+  // Lucario 查询状态。
+  QueryStatus status = 1;
+
+  // 状态补充说明或失败原因。
+  string reason = 2;
+
+  // Lucario 当前缓存视图版本。
+  uint64 view_epoch = 3;
+
+  // 各候选 Worker 的 KV Cache 命中结果。
+  repeated CacheMatch matches = 4;
+}
+
+// 单个 Worker 的 KV Cache 命中结果。
+message CacheMatch {
+  // Worker 所在 Pod 的 IP。
+  string pod_ip = 1;
+
+  // Worker 的 attention data-parallel rank 标识。
+  int32 rank_id = 2;
+
+  // KV Cache 精准命中的 Block 数。
+  // 取值范围为 [0, QueryCacheMatchesRequest.block_hashes 的数量]。
+  int32 matched_blocks = 3;
+
+  // KV Cache 精准命中率，取值范围为 [0, 1]。
+  double hit_rate = 4;
+}
+
+// 调度 Worker 角色。
+enum ScheduleRole {
+  // 未指定 Worker 角色。
+  SCHEDULE_ROLE_UNSPECIFIED = 0;
+
+  // P&D 同机 Worker。
+  SCHEDULE_ROLE_PD = 1;
+
+  // PD 分离场景中的 Prefill Worker。
+  SCHEDULE_ROLE_PREFILL = 2;
+}
+
+// KV Cache 查询状态。
+enum QueryStatus {
+  // 未指定查询状态。
+  QUERY_STATUS_UNSPECIFIED = 0;
+
+  // 查询成功，matches 可以用于调度。
+  QUERY_STATUS_OK = 1;
+
+  // 所有候选 Worker 均未命中。
+  QUERY_STATUS_MISS = 2;
+
+  // Lucario 缓存视图不一致。
+  QUERY_STATUS_VIEW_MISMATCH = 3;
+
+  // Lucario 当前不可用。
+  QUERY_STATUS_UNAVAILABLE = 4;
 }

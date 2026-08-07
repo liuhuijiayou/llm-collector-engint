@@ -1,0 +1,47 @@
+# 讨论元数据
+topic: "KV Cache 候选 Worker 查询与索引设计"
+created: 2026-08-06
+current_round: 7
+max_stale_rounds: 3
+
+decisions:
+  - id: D01
+    title: "以候选 Worker 为主要查询入口"
+    status: confirmed
+    confirmed_at: 1
+    doc_path: "decisions/D01-candidate-worker-query.md"
+  - id: D02
+    title: "确认查询规模与 PrefixHash 命中语义"
+    status: confirmed
+    confirmed_at: 2
+    doc_path: "decisions/D02-query-semantics-and-scale.md"
+  - id: D03
+    title: "首版采用 Worker 私有 map 与逐候选查询"
+    status: confirmed
+    confirmed_at: 3
+    doc_path: null
+  - id: D04
+    title: "预先引入 Bitmap 查询索引"
+    status: rejected
+    confirmed_at: 3
+    doc_path: null
+  - id: D05
+    title: "本次仅改写入路径与快照恢复"
+    status: confirmed
+    confirmed_at: 5
+    doc_path: null
+  - id: D06
+    title: "Discovery 缺失时使用 Unspecified 并告警"
+    status: confirmed
+    confirmed_at: 7
+    doc_path: null
+  - id: D07
+    title: "本次修复 RPC Role 过滤冲突"
+    status: rejected
+    confirmed_at: 6
+    doc_path: null
+  - id: D08
+    title: "增加 2000 Worker 并行写 Benchmark"
+    status: confirmed
+    confirmed_at: 7
+    doc_path: null

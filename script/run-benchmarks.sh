@@ -8,8 +8,7 @@ LUCARIO_BENCH_COUNT=${LUCARIO_BENCH_COUNT:-5}
 go test \
   ./pkg/kvevent \
   ./pkg/kvcache \
-  ./pkg/kvsink \
-  ./pkg/kvrecover \
+  ./pkg/kvsnapshot \
   ./test/perf \
   -run '^$' \
   -bench . \

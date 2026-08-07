@@ -64,7 +64,7 @@ func (k keyspace) node(modelName string, hash kvcache.PrefixHash) string {
 // 该 Set 的首要职责是充当节点的枚举目录：kedis 禁用了全局 SCAN，
 // Layer F 只能靠它列出需要加载哪些 node。
 func (k keyspace) worker(modelName string, w kvcache.WorkerKey) string {
-	return k.modelPrefix(modelName) + "worker:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
+	return k.modelPrefix(modelName) + "worker:" + w.PodIP + ":" + strconv.Itoa(w.RankID)
 }
 
 // workers 返回 worker 注册表 Set key，成员是 workerMember 的编码结果。
@@ -80,7 +80,7 @@ func (k keyspace) cursorWorkers(modelName string) string {
 
 // cursor 返回某个 worker 的 Layer C 游标 key。
 func (k keyspace) cursor(modelName string, w kvcache.WorkerKey) string {
-	return k.modelPrefix(modelName) + "cursor:" + w.InstanceName + ":" + strconv.Itoa(w.AttnDPRank)
+	return k.modelPrefix(modelName) + "cursor:" + w.PodIP + ":" + strconv.Itoa(w.RankID)
 }
 
 // leaderEpoch 返回 leader epoch key，首版仅用于观测。
@@ -88,10 +88,10 @@ func (k keyspace) leaderEpoch() string { return k.prefix + "kv:leader:epoch" }
 
 // workerMember 把 WorkerKey 编码成注册表 Set 的成员。
 func workerMember(w kvcache.WorkerKey) (string, error) {
-	if strings.Contains(w.InstanceName, fieldSeparator) {
-		return "", fmt.Errorf("%w: instance %q", ErrInvalidKeyComponent, w.InstanceName)
+	if strings.Contains(w.PodIP, fieldSeparator) {
+		return "", fmt.Errorf("%w: pod ip %q", ErrInvalidKeyComponent, w.PodIP)
 	}
-	return w.InstanceName + fieldSeparator + strconv.Itoa(w.AttnDPRank), nil
+	return w.PodIP + fieldSeparator + strconv.Itoa(w.RankID), nil
 }
 
 // parseWorkerMember 是 workerMember 的逆操作。
@@ -104,23 +104,23 @@ func parseWorkerMember(member string) (kvcache.WorkerKey, error) {
 	if err != nil {
 		return kvcache.WorkerKey{}, fmt.Errorf("kvsink: malformed rank in worker member %q: %w", member, err)
 	}
-	return kvcache.WorkerKey{InstanceName: member[:index], AttnDPRank: rank}, nil
+	return kvcache.WorkerKey{PodIP: member[:index], RankID: rank}, nil
 }
 
 // placementField 把 (worker, medium) 编码成节点 Hash 的 field 名。
 func placementField(w kvcache.WorkerKey, medium string) (string, error) {
-	if strings.Contains(w.InstanceName, fieldSeparator) {
-		return "", fmt.Errorf("%w: instance %q", ErrInvalidKeyComponent, w.InstanceName)
+	if strings.Contains(w.PodIP, fieldSeparator) {
+		return "", fmt.Errorf("%w: pod ip %q", ErrInvalidKeyComponent, w.PodIP)
 	}
 	if strings.Contains(medium, fieldSeparator) {
 		return "", fmt.Errorf("%w: medium %q", ErrInvalidKeyComponent, medium)
 	}
-	return w.InstanceName + fieldSeparator + strconv.Itoa(w.AttnDPRank) + fieldSeparator + medium, nil
+	return w.PodIP + fieldSeparator + strconv.Itoa(w.RankID) + fieldSeparator + medium, nil
 }
 
 // parsePlacementField 是 placementField 的逆操作。
 //
-// 用 SplitN 从左侧切三段而非按最后一个分隔符切：instance 已保证不含分隔符，
+// 用 SplitN 从左侧切三段而非按最后一个分隔符切：pod ip 已保证不含分隔符，
 // 而 medium 理论上也不含，但从左切能让「medium 含分隔符」这类脏数据以错误
 // 形式暴露，而不是被静默截断。
 func parsePlacementField(field string) (kvcache.WorkerKey, string, error) {
@@ -135,7 +135,7 @@ func parsePlacementField(field string) (kvcache.WorkerKey, string, error) {
 	if parts[2] == "" {
 		return kvcache.WorkerKey{}, "", fmt.Errorf("kvsink: empty medium in placement field %q", field)
 	}
-	return kvcache.WorkerKey{InstanceName: parts[0], AttnDPRank: rank}, parts[2], nil
+	return kvcache.WorkerKey{PodIP: parts[0], RankID: rank}, parts[2], nil
 }
 
 // isMetaField 判断 field 是否为元数据而非 placement。
@@ -145,8 +145,7 @@ func isMetaField(field string) bool { return !strings.Contains(field, fieldSepar
 //
 // 根节点必须编码为空串，不能用 "0"：PrefixHash 底层是 int64，0 是合法取值，
 // 用 "0" 表示根会让恢复时无法区分「根节点」与「父 hash 恰好是 0」。
-// 而 query.go 的链式校验依赖 *node.ParentHash == hashes[i-1]，判错会直接
-// 导致查询结果错误。
+// 必须保持 nil 与合法的零值 parent 可逆，避免恢复后领域元数据失真。
 func encodeParent(parent *kvcache.PrefixHash) string {
 	if parent == nil {
 		return ""
