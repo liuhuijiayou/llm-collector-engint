@@ -254,6 +254,13 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 		if err := msg.Validate(); err != nil {
 			return preparedEvent{dropErr: err}
 		}
+		// 测试/诊断日志：默认 Debug 级别，避免污染生产日志。开启方式见
+		// pkg/consumer/main_test.go 的 TestMain（LUCARIO_DEBUG_LOGS=1）。
+		slog.Debug("prepared kv message",
+			"instance", msg.InstanceName,
+			"sequence", msg.Sequence,
+			"payload_bytes", len(msg.Payload),
+			"topic", string(msg.Topic))
 		return preparedEvent{
 			typeName: events.TypeKV, instanceName: msg.InstanceName,
 			handle: func() events.Result { return c.handleKV(msg, c.isLeader()) },
@@ -266,6 +273,11 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 		if err := msg.Validate(); err != nil {
 			return preparedEvent{dropErr: err}
 		}
+		slog.Debug("prepared engine metrics message",
+			"cluster_name", msg.ClusterName,
+			"pod_uid", msg.PodUID,
+			"observed_at", msg.ObservedAt,
+			"metric_families", len(msg.Metrics))
 		return preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
 	default:
 		return preparedEvent{dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}

@@ -97,7 +97,20 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	}
 
 	evaluation := svc.cursors.Evaluate(ctx.key, msg.Sequence, clearBarrier)
-	return svc.executeDecision(ctx, evaluation)
+	result := svc.executeDecision(ctx, evaluation)
+	// 测试/诊断日志：记录游标决策和最终 disposition，便于在测试中追踪每条 msg
+	// 的处理路径（Apply / Gap / ClearBarrier / Synthetic / Duplicate / Stale）。
+	// 默认 Debug 级别，开启方式见 pkg/kvcache/main_test.go 的 TestMain。
+	slog.Debug("handled kv event",
+		"instance", ctx.message.InstanceName,
+		"sequence", ctx.message.Sequence,
+		"kv_events", len(ctx.batch.Events),
+		"attn_dp_rank", ctx.batch.AttnDpRank,
+		"model", ctx.modelName,
+		"role", ctx.modelKey.Role,
+		"decision", evaluation.Decision.String(),
+		"disposition", result.Disposition)
+	return result
 }
 
 // decodeHandleContext 解码 Layer A 中的不透明 Payload，并根据实例名和
@@ -126,6 +139,17 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 	if err := validateModelName(modelName); err != nil {
 		return handleContext{}, err
 	}
+	// 测试/诊断日志：记录 msg 里 KV Event 数量、attn_dp_rank、model、role 等信息，
+	// 便于在测试中验证 batch 解码、role 推断是否正确。默认 Debug 级别，开启方式见
+	// pkg/kvcache/main_test.go 的 TestMain（LUCARIO_DEBUG_LOGS=1）。
+	slog.Debug("decoded kv batch from msg",
+		"instance", msg.InstanceName,
+		"sequence", msg.Sequence,
+		"kv_events", len(batch.Events),
+		"attn_dp_rank", batch.AttnDpRank,
+		"model", modelName,
+		"role", role,
+		"payload_bytes", len(msg.Payload))
 	return handleContext{
 		message:   msg,
 		batch:     batch,
