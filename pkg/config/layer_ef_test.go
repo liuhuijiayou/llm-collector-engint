@@ -87,12 +87,6 @@ func TestLayerEFDurationDefaults(t *testing.T) {
 	if got := cfg.RecoveryTimeout(); got != 5*time.Second {
 		t.Errorf("RecoveryTimeout=%v, want 5s", got)
 	}
-	if got := cfg.CatchUpFreshness().Seconds(); got != 5 {
-		t.Errorf("CatchUpFreshness=%v seconds, want 5", got)
-	}
-	if got := cfg.CatchUpIdle().Seconds(); got != 3 {
-		t.Errorf("CatchUpIdle=%v seconds, want 3", got)
-	}
 	if got := cfg.RedisCursorTTL(); got != 72*time.Hour {
 		t.Errorf("RedisCursorTTL=%v, want 72h", got)
 	}
@@ -111,12 +105,6 @@ func TestLayerEFDurationOverrides(t *testing.T) {
 	}
 	if got := cfg.RecoveryTimeout().Seconds(); got != 60 {
 		t.Errorf("RecoveryTimeout=%v, want 60s", got)
-	}
-	if got := cfg.CatchUpFreshness().Seconds(); got != 9 {
-		t.Errorf("CatchUpFreshness=%v, want 9s", got)
-	}
-	if got := cfg.CatchUpIdle().Seconds(); got != 7 {
-		t.Errorf("CatchUpIdle=%v, want 7s", got)
 	}
 	if got := cfg.RedisCursorTTL(); got != time.Hour {
 		t.Errorf("RedisCursorTTL=%v, want 1h", got)

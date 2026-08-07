@@ -29,8 +29,6 @@ type Runtime struct {
 	// RedisSinkEnabled 用指针以区分「未配置」与「显式关闭」：未配置时默认开启。
 	RedisSinkEnabled      *bool  `json:"redis_sink_enabled"`
 	RedisSinkPrefix       string `json:"redis_sink_prefix"`
-	RedisSinkShards       int    `json:"redis_sink_shards"`
-	RedisSinkMaxRetry     int    `json:"redis_sink_max_retry"`
 	RedisCursorTTLSeconds int    `json:"redis_cursor_ttl_seconds"`
 	// RedisSnapshotIntervalSeconds controls best-effort full checkpoints. The
 	// legacy sink fields remain accepted for configuration compatibility.
@@ -40,13 +38,8 @@ type Runtime struct {
 	RedisSnapshotGenerationTTLSeconds int `json:"redis_snapshot_generation_ttl_seconds"`
 
 	// Layer F：Recovery。启动时从最近完整 generation 恢复内存账本。
-	RecoveryEnabled         *bool `json:"recovery_enabled"`
-	RecoveryScanBatchSize   int64 `json:"recovery_scan_batch_size"`
-	RecoveryLoadConcurrency int   `json:"recovery_load_concurrency"`
-	RecoveryPipelineDepth   int   `json:"recovery_pipeline_depth"`
-	RecoveryTimeoutSeconds  int   `json:"recovery_timeout_seconds"`
-	CatchUpFreshnessSeconds int   `json:"catchup_freshness_seconds"`
-	CatchUpIdleSeconds      int   `json:"catchup_idle_seconds"`
+	RecoveryEnabled        *bool `json:"recovery_enabled"`
+	RecoveryTimeoutSeconds int   `json:"recovery_timeout_seconds"`
 
 	HTTPPort int `json:"-"`
 	GRPCPort int `json:"-"`
@@ -126,14 +119,11 @@ func Parse(raw string) (Runtime, error) {
 // 只拒绝负值；零值一律视为「未配置」并在各层的 withDefaults 中填充默认，
 // 沿用本项目既有的配置风格。
 func (c Runtime) validateLayerEF() error {
-	if c.RedisSinkShards < 0 || c.RedisSinkMaxRetry < 0 || c.RedisCursorTTLSeconds < 0 || c.RedisSnapshotIntervalSeconds < 0 || c.RedisSnapshotGenerationTTLSeconds < 0 {
-		return fmt.Errorf("redis sink shards, max retry, cursor TTL, snapshot interval, and generation TTL must not be negative")
+	if c.RedisCursorTTLSeconds < 0 || c.RedisSnapshotIntervalSeconds < 0 || c.RedisSnapshotGenerationTTLSeconds < 0 {
+		return fmt.Errorf("redis sink cursor TTL, snapshot interval, and generation TTL must not be negative")
 	}
-	if c.RecoveryScanBatchSize < 0 || c.RecoveryLoadConcurrency < 0 || c.RecoveryPipelineDepth < 0 {
-		return fmt.Errorf("recovery scan batch size, load concurrency, and pipeline depth must not be negative")
-	}
-	if c.RecoveryTimeoutSeconds < 0 || c.CatchUpFreshnessSeconds < 0 || c.CatchUpIdleSeconds < 0 {
-		return fmt.Errorf("recovery timeout and catch-up windows must not be negative")
+	if c.RecoveryTimeoutSeconds < 0 {
+		return fmt.Errorf("recovery timeout must not be negative")
 	}
 	// Layer E 与 Layer F 读写同一份数据，前缀由同一个字段提供，因此无需交叉校验；
 	// 但启用 Sink 而不启用 Recovery 会导致重启后从空账本开始并覆盖 Redis，
@@ -186,22 +176,6 @@ func (c Runtime) RecoveryTimeout() time.Duration {
 		return 5 * time.Second
 	}
 	return time.Duration(c.RecoveryTimeoutSeconds) * time.Second
-}
-
-// CatchUpFreshness 返回「消息足够新即视为追平」的阈值，默认 5 秒。
-func (c Runtime) CatchUpFreshness() time.Duration {
-	if c.CatchUpFreshnessSeconds <= 0 {
-		return 5 * time.Second
-	}
-	return time.Duration(c.CatchUpFreshnessSeconds) * time.Second
-}
-
-// CatchUpIdle 返回「无新消息即视为消费到底」的阈值，默认 3 秒。
-func (c Runtime) CatchUpIdle() time.Duration {
-	if c.CatchUpIdleSeconds <= 0 {
-		return 3 * time.Second
-	}
-	return time.Duration(c.CatchUpIdleSeconds) * time.Second
 }
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
