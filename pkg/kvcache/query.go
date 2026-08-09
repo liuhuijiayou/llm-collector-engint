@@ -1,6 +1,9 @@
 package kvcache
 
-import "sort"
+import (
+	"sort"
+	"time"
+)
 
 // longestPrefixMatch 用二分查找返回 hashes 的最长连续前缀命中数，以及最后命中
 // 节点上的介质副本。假设前缀属性成立：hashes[i] 存在则 hashes[0..i-1] 也存在。
@@ -20,6 +23,7 @@ func longestPrefixMatch(state *WorkerState, hashes []PrefixHash) (int, []string)
 	if result == 0 {
 		return 0, nil
 	}
+	state.touch(time.Now())
 	return result, sortedMedia(state.prefixes[hashes[result-1]].Media)
 }
 

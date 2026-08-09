@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
@@ -32,8 +33,23 @@ type ModelCache struct {
 // WorkerState 是单个 worker/rank 的权威 KV 状态。Instance Actor 保证生产路径
 // 单写；RWMutex 仍用于保护直接调用、查询和快照等并发读写入口。
 type WorkerState struct {
-	mu       sync.RWMutex
-	prefixes map[PrefixHash]*WorkerPrefix
+	mu             sync.RWMutex
+	prefixes       map[PrefixHash]*WorkerPrefix
+	lastAccessNano atomic.Int64
+}
+
+// touch 把 Worker 的最近访问时间刷新为 now。
+func (s *WorkerState) touch(now time.Time) {
+	s.lastAccessNano.Store(now.UnixNano())
+}
+
+// lastAccess 返回 Worker 的最近访问时间；从未访问时返回零值。
+func (s *WorkerState) lastAccess() time.Time {
+	nano := s.lastAccessNano.Load()
+	if nano == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nano)
 }
 
 // WorkerPrefix 保存某个 Worker 对一个累计 PrefixHash 的元信息和介质副本。

@@ -204,7 +204,19 @@ func run() error {
 	}
 
 	kvService := kvcache.New(instanceDiscovery)
-	kvcache.StartStatsLogger(ctx, kvService.Cache(), 10*time.Second)
+	// Worker 级 LRU 淘汰挂在周期统计的同一 tick 上，直接复用统计快照：
+	// 全局 hash 块数越过 max_hashes 高水位时按最近最久未访问顺序清空
+	// Worker 的 hash 存储，直到回落到 x-a。
+	lruMax, lruMargin := 0, 0
+	if cfg.KVLRUEvictEnabled() {
+		lruMax, lruMargin = cfg.KVLRUMax(), cfg.KVLRUMargin()
+	}
+	kvcache.StartStatsLogger(ctx, kvService.Cache(), 10*time.Second, lruMax, lruMargin)
+	// WorkerPrefix TTL 兜底回收：丢失的 BlockRemoved 会让 PrefixHash 永久泄漏，
+	// 后台 mark-sweep 按 UpdatedAt 回收孤立子树。不在事件热路径上。
+	if cfg.KVTTLSweepEnabled() {
+		kvcache.StartTTLSweeper(ctx, kvService.Cache(), cfg.KVPrefixTTL(), cfg.KVTTLSweepInterval())
+	}
 	metricsService := enginemetrics.New(ctx, redisClient, instanceDiscovery, cfg.MetricsRetention())
 	grpcAPI.SetServices(kvService, metricsService)
 	httpAPI.SetServices(kvService, metricsService)

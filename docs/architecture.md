@@ -185,7 +185,7 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 | `pkg/consumer/events` | Layer A 传输信封、校验与路由 |
 | `pkg/kvevent` | Layer B KV 领域协议与 msgpack 解码 |
 | `pkg/cursor` | Layer C per-rank sequence 状态机 |
-| `pkg/kvcache` | Layer D 内存账本、原子 apply/clear、全量导出/恢复；查询接口暂时返回空结果 |
+| `pkg/kvcache` | Layer D 内存账本、原子 apply/clear、全量导出/恢复、WorkerPrefix TTL 兜底回收；查询接口暂时返回空结果 |
 | `pkg/kvsnapshot` | 周期性版本化 Redis 全量快照、双 generation 回退 |
 | `pkg/kvsink`、`pkg/kvrecover` | 未接入主流程的旧增量持久化兼容代码 |
 | `pkg/metrics` | Metrics 事件占位 handler |
@@ -205,6 +205,9 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 | `redis_snapshot_interval_seconds` | 完整快照周期 | 30 秒 |
 | `redis_snapshot_generation_ttl_seconds` | generation 数据兜底回收周期 | 7 天，必须长于快照周期 |
 | `recovery_timeout_seconds` | 近似恢复启动预算；超时后空 Cache 启动 | 5 秒 |
+| `kv_prefix_ttl_enabled` | 启用 WorkerPrefix TTL 兜底回收 | 未配置时开启 |
+| `kv_prefix_ttl_seconds` | 单个 WorkerPrefix 无刷新时的最长存活时间 | 24 小时 |
+| `kv_ttl_sweep_interval_seconds` | 后台 mark-sweep 周期 | 1 小时，必须短于 TTL |
 
 配置禁止“开启 Sink、关闭 Recovery”的组合，避免进程从空内存开始并覆盖已有 snapshot。两层可同时显式关闭，用于保留无持久化的旧行为。
 
@@ -215,7 +218,8 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 - Layer A 严格接受 collector typed envelope，并保留历史 typed KV 的 `instance_name` 兼容；后续协议变更仍需用跨仓库契约测试保持一致。
 - 热门 PrefixHash 仍会形成必要的 shard 竞争；需要用真实共享前缀比例持续校准 shard 数量。
 - 完整快照会产生 O(placement 数) 的复制与编码成本；快照重叠时直接跳过本轮。
-- Placement TTL 尚未实现；实现前，gap 丢失 Remove 产生的幽灵 placement 只能等待后续事件或 Clear 收敛。
+- WorkerPrefix TTL 已实现为后台 mark-sweep（默认 24 小时 TTL、1 小时周期），只兜底回收内存，不做读侧过滤；TTL 窗口内由 gap 丢失 Remove 产生的幽灵 placement 仍只能等待后续事件或 Clear 收敛。
+- Worker 级清理尚未实现：Pod 销毁后 `WorkerState` 与 `ModelCache` 仍驻留 `sync.Map`。正常路径由 collector 合成的 `AllBlocksCleared` 覆盖，残留由 PrefixHash 级 TTL 兜底。
 
 ## 10. 专题文档
 

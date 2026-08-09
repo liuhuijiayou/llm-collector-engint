@@ -11,8 +11,9 @@ import (
 
 // WorkerStats 是单个 worker 的统计快照。
 type WorkerStats struct {
-	Worker   WorkerKey
-	Prefixes int
+	Worker     WorkerKey
+	Prefixes   int
+	LastAccess time.Time
 }
 
 // ModelStats 是单个 (ModelName, Role) 分片的统计快照。
@@ -41,7 +42,7 @@ func (c *Cache) Stats() []ModelStats {
 			state.mu.RLock()
 			count := len(state.prefixes)
 			state.mu.RUnlock()
-			ms.Workers = append(ms.Workers, WorkerStats{Worker: worker, Prefixes: count})
+			ms.Workers = append(ms.Workers, WorkerStats{Worker: worker, Prefixes: count, LastAccess: state.lastAccess()})
 			ms.TotalHashes += count
 			return true
 		})
@@ -67,8 +68,13 @@ func (c *Cache) Stats() []ModelStats {
 }
 
 // StartStatsLogger 启动一个后台 goroutine，每 interval 打印一次 Cache 统计。
+//
+// maxHashes > 0 时，同一 tick 会复用刚采集的统计快照执行一轮 Worker 级 LRU
+// 淘汰检查（见 lru.go）：全局 hash 块数越过 maxHashes 时按最近最久未访问
+// 顺序清空 Worker 的 hash 存储，直到回落到 maxHashes-margin。复用统计快照
+// 避免了独立的淘汰 goroutine 和重复的全量扫描。
 // 返回的 cancel 函数可用于提前停止；通常随进程生命周期运行，由 ctx 控制退出。
-func StartStatsLogger(ctx context.Context, cache *Cache, interval time.Duration) {
+func StartStatsLogger(ctx context.Context, cache *Cache, interval time.Duration, maxHashes, margin int) {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -77,14 +83,17 @@ func StartStatsLogger(ctx context.Context, cache *Cache, interval time.Duration)
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				logCacheStats(cache)
+				stats := cache.Stats()
+				logCacheStats(stats)
+				if maxHashes > 0 {
+					runLRUEviction(ctx, cache, stats, maxHashes, margin)
+				}
 			}
 		}
 	}()
 }
 
-func logCacheStats(cache *Cache) {
-	stats := cache.Stats()
+func logCacheStats(stats []ModelStats) {
 	totalWorkers := 0
 	totalHashes := 0
 	for _, ms := range stats {

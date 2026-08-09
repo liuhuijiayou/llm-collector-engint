@@ -9,7 +9,6 @@ import (
 func TestParse(t *testing.T) {
 	cfg, err := Parse(`
 kafka_topic: events
-kafka_partition_count: 4
 redis_resource: redis
 engine_metrics_retention_seconds: 600
 leader_lease_seconds: 15
@@ -29,21 +28,21 @@ discovery_k8s:
 }
 
 func TestParseShortLeaderLease(t *testing.T) {
-	if _, err := Parse(`{"kafka_topic":"events","kafka_partition_count":4,"redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":4,"leader_renew_seconds":1}`); err != nil {
+	if _, err := Parse(`{"kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":4,"leader_renew_seconds":1}`); err != nil {
 		t.Fatalf("valid short leader lease rejected: %v", err)
 	}
 }
 
 func TestParseAllowsMissingKafkaPartitionCount(t *testing.T) {
-	if _, err := Parse(`{"kess_service_name":"lucario","bizdef":"infra","kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`); err != nil {
+	if _, err := Parse(`{"kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`); err != nil {
 		t.Fatalf("missing legacy kafka_partition_count rejected: %v", err)
 	}
 }
 
 func TestParseRejectsUnknownFields(t *testing.T) {
 	for _, raw := range []string{
-		`{"kafka_topic":"events","kafka_partition_count":4,"redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5,"leader_renew_second":5}`,
-		`{"kafka_topic":"events","kafka_partition_count":4,"kafka_group":"lucario","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`,
+		`{"kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5,"leader_renew_second":5}`,
+		`{"kafka_topic":"events","kafka_group":"lucario","redis_resource":"redis","engine_metrics_retention_seconds":600,"leader_lease_seconds":15,"leader_renew_seconds":5}`,
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("Parse(%q) accepted invalid configuration", raw)
@@ -54,7 +53,6 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 func TestParseRejectsMultipleDocuments(t *testing.T) {
 	_, err := Parse(`
 kafka_topic: events
-kafka_partition_count: 4
 redis_resource: redis
 engine_metrics_retention_seconds: 600
 leader_lease_seconds: 15
@@ -68,13 +66,13 @@ kafka_topic: ignored
 }
 
 func TestParseRequiresMetricsRetention(t *testing.T) {
-	if _, err := Parse(`{"kafka_topic":"events","kafka_partition_count":4,"redis_resource":"redis","leader_lease_seconds":15,"leader_renew_seconds":5}`); err == nil {
+	if _, err := Parse(`{"kafka_topic":"events","redis_resource":"redis","leader_lease_seconds":15,"leader_renew_seconds":5}`); err == nil {
 		t.Fatal("missing engine metrics retention accepted")
 	}
 }
 
 func TestParseRejectsMetricsRetentionOverflow(t *testing.T) {
-	if _, err := Parse(`{"kafka_topic":"events","kafka_partition_count":4,"redis_resource":"redis","engine_metrics_retention_seconds":9223372037,"leader_lease_seconds":15,"leader_renew_seconds":5}`); err == nil {
+	if _, err := Parse(`{"kafka_topic":"events","redis_resource":"redis","engine_metrics_retention_seconds":9223372037,"leader_lease_seconds":15,"leader_renew_seconds":5}`); err == nil {
 		t.Fatal("overflowing engine metrics retention accepted")
 	}
 }
