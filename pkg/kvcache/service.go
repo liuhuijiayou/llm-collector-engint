@@ -13,6 +13,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/cursor"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 )
 
 var ErrLeaderLeaseLost = errors.New("leader lease is not active")
@@ -98,6 +99,8 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	if !ctx.isLeader {
 		return events.Result{Disposition: events.Retry, Err: ErrLeaderLeaseLost}
 	}
+	perf.Record(perf.MetricKVEventCount, len(ctx.batch.Events),
+		perf.Tag{Key: perf.TagModel, Value: ctx.modelName}, roleTag(ctx.modelKey.Role))
 
 	// 采样 defer 先于锁 defer 注册，故在 LIFO 顺序中最后执行：此时 model 与
 	// worker 锁均已释放，sampleKVMsg 可以安全地读任意 worker 的状态。
