@@ -204,6 +204,7 @@ func run() error {
 	}
 
 	kvService := kvcache.New(instanceDiscovery)
+	kvcache.StartStatsLogger(ctx, kvService.Cache(), 10*time.Second)
 	metricsService := enginemetrics.New(ctx, redisClient, instanceDiscovery, cfg.MetricsRetention())
 	grpcAPI.SetServices(kvService, metricsService)
 	httpAPI.SetServices(kvService, metricsService)
