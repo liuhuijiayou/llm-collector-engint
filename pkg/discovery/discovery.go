@@ -14,11 +14,53 @@ import (
 
 const maxRetries = 15
 
+// ScheduleRole 标识候选 Worker 在调度中的角色，与 gRPC 协议 ScheduleRole 对应。
+type ScheduleRole int
+
+const (
+	// ScheduleRoleUnspecified 表示未指定 Worker 角色。
+	ScheduleRoleUnspecified ScheduleRole = iota
+	// ScheduleRolePD 表示 P&D 同机 Worker。
+	ScheduleRolePD
+	// ScheduleRolePrefill 表示 PD 分离场景中的 Prefill Worker。
+	ScheduleRolePrefill
+)
+
+// InstanceLabel 是 Kubernetes Pod 上标记 Worker 角色的标签键。
+const InstanceLabel = "wanqing.inference.instance/role"
+
+const (
+	// PrefillInstance 标记 PD 分离场景中的 Prefill Worker。
+	PrefillInstance = "prefill"
+	// DecodeInstance 标记 PD 分离场景中的 Decode Worker。
+	DecodeInstance = "decode"
+)
+
+// scheduleRoleFromLabels 根据 Pod 上的 InstanceLabel 推断 Worker 的调度角色。
+//
+// 标签值为 prefill → ScheduleRolePrefill；标签值为 decode 或其他非空值 →
+// ScheduleRolePD（P&D 同机）；标签缺失时回退到 ScheduleRoleUnspecified。
+func scheduleRoleFromLabels(labels map[string]string) ScheduleRole {
+	switch labels[InstanceLabel] {
+	case PrefillInstance:
+		return ScheduleRolePrefill
+	case DecodeInstance:
+		return ScheduleRolePD
+	case "":
+		return ScheduleRoleUnspecified
+	default:
+		// 既非 prefill 也非 decode 的标签视为 P&D 同机 Worker。
+		return ScheduleRolePD
+	}
+}
+
 type Instance struct {
 	ClusterName string
 	PodUID      string
 	ModelName   string
 	Address     string
+	PodIP       string
+	Role        ScheduleRole
 	Protocol    string
 	Namespace   string
 	Name        string

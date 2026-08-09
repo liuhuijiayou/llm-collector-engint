@@ -122,6 +122,54 @@ func TestHandleAppliesBatchEventsInOriginalOrder(t *testing.T) {
 	})
 }
 
+// TestHandleKeysWorkerByRealPodIP verifies that WorkerKey.PodIP comes from
+// discovery's real Pod IP (RPC CacheCandidate.pod_ip), not the Kafka
+// InstanceName (v2.cluster.pod_uid format). Uses distinct values so a
+// regression that falls back to InstanceName fails loudly.
+func TestHandleKeysWorkerByRealPodIP(t *testing.T) {
+	svc := &Service{
+		discovery: &stubDiscovery{
+			instances: map[discovery.InstanceKey]discovery.Instance{
+				{ClusterName: "cluster-a", PodUID: "pod-a"}: {
+					ModelName:   testModelName,
+					ClusterName: "cluster-a",
+					PodUID:      "pod-a",
+					Address:     "1.0.1.1:9000",
+					PodIP:       "1.0.1.1",
+					Role:        discovery.ScheduleRoleUnspecified,
+				},
+			},
+		},
+		cursors: cursor.NewTracker(),
+		cache:   NewCache(),
+	}
+	msg := events.KafkaKVEventMessage{
+		ClusterName:  "cluster-a",
+		PodUID:       "pod-a",
+		InstanceName: "v2.Y2x1c3Rlci1h.cG9kLWE",
+		Sequence:     1,
+		Payload: func() []byte {
+			payload, err := msgpack.Marshal([]interface{}{1.0, []interface{}{storedEvent(101, nil)}, 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return payload
+		}(),
+	}
+	assertDisposition(t, svc.Handle(msg, true), events.Ack)
+
+	wantKey := cursor.Key{ModelName: testModelName, PodIP: "1.0.1.1", RankID: 0}
+	assertCursor(t, svc, wantKey, cursor.StateHealthy, 1)
+	assertServicePlacements(t, svc, WorkerKey{PodIP: "1.0.1.1", RankID: 0}, 101)
+
+	// The v2-format InstanceName must NOT appear as a worker key in the cache.
+	for _, model := range []*ModelCache{svc.cache.getOrCreateModel(ModelKey{ModelName: testModelName, Role: ScheduleRoleUnspecified})} {
+		if _, ok := model.findWorker(WorkerKey{PodIP: "v2.Y2x1c3Rlci1h.cG9kLWE", RankID: 0}); ok {
+			t.Fatal("cursor/worker keyed by InstanceName instead of real PodIP")
+		}
+	}
+}
+
 // handle 以 leader 身份调用 Service.Handle。
 func handle(svc *Service, msg events.KafkaKVEventMessage) events.Result {
 	return svc.Handle(msg, true)
@@ -142,7 +190,14 @@ func newTestService() *Service {
 	return &Service{
 		discovery: &stubDiscovery{
 			instances: map[discovery.InstanceKey]discovery.Instance{
-				{ClusterName: "cluster-a", PodUID: "pod-a"}: {ModelName: testModelName, ClusterName: "cluster-a", PodUID: "pod-a"},
+				{ClusterName: "cluster-a", PodUID: "pod-a"}: {
+					ModelName:   testModelName,
+					ClusterName: "cluster-a",
+					PodUID:      "pod-a",
+					Address:     "engine-a:9000",
+					PodIP:       "engine-a",
+					Role:        discovery.ScheduleRoleUnspecified,
+				},
 			},
 		},
 		cursors: cursor.NewTracker(),

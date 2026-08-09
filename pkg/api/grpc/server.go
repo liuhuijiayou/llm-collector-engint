@@ -3,6 +3,7 @@ package grpc
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"strconv"
 	"sync/atomic"
@@ -89,6 +90,14 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 	blockHashes := request.GetBlockHashes()
 	candidates := filterCacheCandidates(request.GetCandidates())
 
+	slog.Info("QueryCacheMatches request",
+		"model_service", request.GetModelService(),
+		"role", request.GetRole().String(),
+		"block_hashes", len(blockHashes),
+		"candidates_raw", len(request.GetCandidates()),
+		"candidates", len(candidates))
+
+	start := time.Now()
 	result, err := s.kvcache.MatchPrefixByRole(
 		request.GetModelService(),
 		toKVScheduleRole(request.GetRole()),
@@ -96,12 +105,23 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 		candidates,
 	)
 	if err != nil {
+		slog.Info("QueryCacheMatches response",
+			"model_service", request.GetModelService(),
+			"status", pb.QueryStatus_QUERY_STATUS_UNAVAILABLE.String(),
+			"elapsed", time.Since(start),
+			"error", err)
 		return &pb.QueryCacheMatchesResponse{
 			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
 			Reason: err.Error(),
 		}, nil
 	}
-	return toQueryCacheMatchesResponse(result, blockHashes), nil
+	response := toQueryCacheMatchesResponse(result, blockHashes)
+	slog.Info("QueryCacheMatches response",
+		"model_service", request.GetModelService(),
+		"status", response.GetStatus().String(),
+		"matches", len(response.GetMatches()),
+		"elapsed", time.Since(start))
+	return response, nil
 }
 
 // filterCacheCandidates 在 RPC 层对候选 Worker 做基本校验与去重，结果顺序
@@ -143,26 +163,28 @@ func toKVScheduleRole(role pb.ScheduleRole) kvcache.ScheduleRole {
 	}
 }
 
-func toPrefixHashes(blockHashes []uint64) []kvcache.PrefixHash {
+func toPrefixHashes(blockHashes []int64) []kvcache.PrefixHash {
 	if len(blockHashes) == 0 {
 		return nil
 	}
 	hashes := make([]kvcache.PrefixHash, 0, len(blockHashes))
 	for _, hash := range blockHashes {
-		hashes = append(hashes, kvcache.PrefixHash(int64(hash)))
+		hashes = append(hashes, kvcache.PrefixHash(hash))
 	}
 	return hashes
 }
 
-func toQueryCacheMatchesResponse(result kvcache.CacheMatchResult, blockHashes []uint64) *pb.QueryCacheMatchesResponse {
+func toQueryCacheMatchesResponse(result kvcache.CacheMatchResult, blockHashes []int64) *pb.QueryCacheMatchesResponse {
 	total := int32(len(blockHashes))
 	matches := make([]*pb.CacheMatch, 0, len(result.Matches))
 	anyHit := false
 	for _, match := range result.Matches {
 		matched := int32(match.MatchedBlocks)
-		if matched > 0 {
-			anyHit = true
+		if matched <= 0 {
+			// 0 命中的候选不返回：调度器只关心有 KV Cache 可用的 worker。
+			continue
 		}
+		anyHit = true
 		hitRate := 0.0
 		if total > 0 {
 			hitRate = float64(matched) / float64(total)

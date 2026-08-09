@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
@@ -18,6 +19,20 @@ var ErrLeaderLeaseLost = errors.New("leader lease is not active")
 
 // 编译期断言 *Service 实现 PrefixReader 接口。
 var _ PrefixReader = (*Service)(nil)
+
+// msgSampleInterval 是 KV msg 采样日志的打印间隔：每 N 条 msg 打一次。
+// 第 0 条 msg 也会打印，用于确认解码与字段对齐。
+const msgSampleInterval = 1000
+
+// msgSampleMaxWorkers / msgSampleMaxPrefixes 限制单条采样日志的体积：
+// 每个模型最多打印这么多个 worker，每个 worker 最多打印这么多前缀。
+const (
+	msgSampleMaxWorkers  = 3
+	msgSampleMaxPrefixes = 5
+)
+
+// totalKVMsgsHandled 累计已处理的 KV msg 数，供采样日志做边界判定。
+var totalKVMsgsHandled atomic.Int64
 
 // InstanceLookup 抽象 discovery 的实例查询能力，使 Service 可在测试中注入桩。
 // 生产实现由 *discovery.Discovery 提供。
@@ -84,6 +99,14 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 		return events.Result{Disposition: events.Retry, Err: ErrLeaderLeaseLost}
 	}
 
+	// 采样 defer 先于锁 defer 注册，故在 LIFO 顺序中最后执行：此时 model 与
+	// worker 锁均已释放，sampleKVMsg 可以安全地读任意 worker 的状态。
+	var evaluation cursor.Evaluation
+	var result events.Result
+	defer func() {
+		svc.sampleKVMsg(ctx, evaluation, result)
+	}()
+
 	model := svc.cache.getOrCreateModel(ctx.modelKey)
 	worker := workerKeyFromCursor(ctx.key)
 	model.lifecycleMu.RLock()
@@ -93,14 +116,12 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	defer state.mu.Unlock()
 	clearBarrier, err := classifyClearBarrier(ctx.batch)
 	if err != nil {
-		return svc.handleInvalidClearBarrier(ctx, err)
+		result = svc.handleInvalidClearBarrier(ctx, err)
+		return result
 	}
 
-	evaluation := svc.cursors.Evaluate(ctx.key, msg.Sequence, clearBarrier)
-	result := svc.executeDecision(ctx, evaluation)
-	// 测试/诊断日志：记录游标决策和最终 disposition，便于在测试中追踪每条 msg
-	// 的处理路径（Apply / Gap / ClearBarrier / Synthetic / Duplicate / Stale）。
-	// 默认 Debug 级别，开启方式见 pkg/kvcache/main_test.go 的 TestMain。
+	evaluation = svc.cursors.Evaluate(ctx.key, msg.Sequence, clearBarrier)
+	result = svc.executeDecision(ctx, evaluation)
 	slog.Debug("handled kv event",
 		"instance", ctx.message.InstanceName,
 		"sequence", ctx.message.Sequence,
@@ -113,6 +134,30 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	return result
 }
 
+// sampleKVMsg 按每 msgSampleInterval 条 msg 采样一次，打印 msg 信息和当前
+// 内存 KV Cache 的样本状态。第 0 条 msg 也会打印，用于启动后确认解码对齐。
+func (svc *Service) sampleKVMsg(ctx handleContext, evaluation cursor.Evaluation, result events.Result) {
+	prev := totalKVMsgsHandled.Load()
+	total := totalKVMsgsHandled.Add(1)
+	if prev != 0 && prev/msgSampleInterval == total/msgSampleInterval {
+		return
+	}
+	workers := svc.cache.sampleWorkers(ctx.modelKey, msgSampleMaxWorkers, msgSampleMaxPrefixes)
+	slog.Info("kv msg sample",
+		"total_msgs", total,
+		"instance", ctx.message.InstanceName,
+		"cluster_name", ctx.message.ClusterName,
+		"pod_uid", ctx.message.PodUID,
+		"sequence", ctx.message.Sequence,
+		"attn_dp_rank", ctx.batch.AttnDpRank,
+		"model", ctx.modelName,
+		"role", ctx.modelKey.Role,
+		"kv_events", len(ctx.batch.Events),
+		"decision", evaluation.Decision.String(),
+		"disposition", result.Disposition.String(),
+		"cache_workers", workers)
+}
+
 // decodeHandleContext 解码 Layer A 中的不透明 Payload，并根据实例名和
 // attn_dp_rank 构造独立的 Sequence Cursor Key。
 func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader bool) (handleContext, error) {
@@ -120,13 +165,18 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 	if err != nil {
 		return handleContext{}, err
 	}
-	// 模型名称不在 Kafka 信封中携带，统一通过 discovery 按 (ClusterName, PodUID) 反查。
+	// 模型名称与真实 PodIP 都不在 Kafka 信封中携带，统一通过 discovery 按
+	// (ClusterName, PodUID) 反查。WorkerKey.PodIP 必须是真实 IP（与 gRPC
+	// CacheCandidate.pod_ip 一致），Role 由 instanceFromPod 在发现时一次性
+	// 填好，这里直接读字段，不再每条消息都解析标签或拆 Address。
 	modelName := ""
 	role := ScheduleRoleUnspecified
+	workerPodIP := ""
 	if svc.discovery != nil {
 		if instance, ok := svc.discovery.GetInstance(msg.ClusterName, msg.PodUID); ok {
 			modelName = instance.ModelName
-			role = ScheduleRoleFromInstance(instance.Labels)
+			role = instance.Role
+			workerPodIP = instance.PodIP
 		}
 	}
 	if role == ScheduleRoleUnspecified && (msg.ClusterName != "" || msg.PodUID != "") {
@@ -139,6 +189,9 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 	if err := validateModelName(modelName); err != nil {
 		return handleContext{}, err
 	}
+	if workerPodIP == "" {
+		return handleContext{}, fmt.Errorf("kvcache: discovery returned empty pod ip for cluster=%s pod_uid=%s", msg.ClusterName, msg.PodUID)
+	}
 	// 测试/诊断日志：记录 msg 里 KV Event 数量、attn_dp_rank、model、role 等信息，
 	// 便于在测试中验证 batch 解码、role 推断是否正确。默认 Debug 级别，开启方式见
 	// pkg/kvcache/main_test.go 的 TestMain（LUCARIO_DEBUG_LOGS=1）。
@@ -149,6 +202,7 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 		"attn_dp_rank", batch.AttnDpRank,
 		"model", modelName,
 		"role", role,
+		"worker_pod_ip", workerPodIP,
 		"payload_bytes", len(msg.Payload))
 	return handleContext{
 		message:   msg,
@@ -158,7 +212,7 @@ func (svc *Service) decodeHandleContext(msg events.KafkaKVEventMessage, isLeader
 		isLeader:  isLeader,
 		key: cursor.Key{
 			ModelName: modelName,
-			PodIP:     msg.InstanceName,
+			PodIP:     workerPodIP,
 			RankID:    batch.AttnDpRank,
 		},
 	}, nil
