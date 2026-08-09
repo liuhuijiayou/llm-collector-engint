@@ -42,6 +42,24 @@ type Runtime struct {
 	RecoveryEnabled        *bool `json:"recovery_enabled"`
 	RecoveryTimeoutSeconds int   `json:"recovery_timeout_seconds"`
 
+	// Layer D：WorkerPrefix TTL 兜底回收。丢失的 BlockRemoved 会让 PrefixHash
+	// 永久泄漏在内存里，后台 mark-sweep 按 UpdatedAt 回收孤立子树。
+	//
+	// KVPrefixTTLEnabled 用指针以区分「未配置」与「显式关闭」：未配置时默认开启。
+	KVPrefixTTLEnabled        *bool `json:"kv_prefix_ttl_enabled"`
+	KVPrefixTTLSeconds        int   `json:"kv_prefix_ttl_seconds"`
+	KVTTLSweepIntervalSeconds int   `json:"kv_ttl_sweep_interval_seconds"`
+
+	// Layer D：Worker 级 LRU 淘汰。全局 hash 块数超过高水位
+	// kv_lru_max_hashes (x，默认一亿) 时，按最近最久未访问的 Worker 顺序
+	// 整体清空其 hash 存储，直到块数回落到 x - kv_lru_evict_margin
+	// (a，默认 5 万) 以下。
+	//
+	// KVLRUEnabled 用指针以区分「未配置」与「显式关闭」：未配置时默认开启。
+	KVLRUEnabled     *bool `json:"kv_lru_evict_enabled"`
+	KVLRUMaxHashes   int   `json:"kv_lru_max_hashes"`
+	KVLRUEvictMargin int   `json:"kv_lru_evict_margin"`
+
 	LogLevel string `json:"log_level"`
 
 	HTTPPort int `json:"-"`
@@ -128,6 +146,23 @@ func (c Runtime) validateLayerEF() error {
 	if c.RecoveryTimeoutSeconds < 0 {
 		return fmt.Errorf("recovery timeout must not be negative")
 	}
+	if c.KVPrefixTTLSeconds < 0 || c.KVTTLSweepIntervalSeconds < 0 {
+		return fmt.Errorf("kv prefix TTL and sweep interval must not be negative")
+	}
+	if c.KVLRUMaxHashes < 0 || c.KVLRUEvictMargin < 0 {
+		return fmt.Errorf("kv LRU max hashes and evict margin must not be negative")
+	}
+	// 滞回带必须严格小于高水位，否则淘汰目标 x-a 非正，一轮淘汰会清空全部
+	// Worker 的 hash 存储。用生效值校验：只调低高水位而不改滞回带时，
+	// 默认的 5 万滞回带可能反超新的高水位。
+	if c.KVLRUEvictEnabled() && c.KVLRUMargin() >= c.KVLRUMax() {
+		return fmt.Errorf("kv_lru_evict_margin must be smaller than kv_lru_max_hashes")
+	}
+	// TTL 是泄漏兜底，不是一致性机制：扫描周期必须明显短于 TTL，否则单个
+	// 泄漏条目的实际存活时间会被扫描间隔而不是 TTL 决定。
+	if c.KVTTLSweepEnabled() && c.KVTTLSweepInterval() >= c.KVPrefixTTL() {
+		return fmt.Errorf("kv_ttl_sweep_interval_seconds must be shorter than kv_prefix_ttl_seconds")
+	}
 	// Layer E 与 Layer F 读写同一份数据，前缀由同一个字段提供，因此无需交叉校验；
 	// 但启用 Sink 而不启用 Recovery 会导致重启后从空账本开始并覆盖 Redis，
 	// 属于危险组合，明确拒绝。
@@ -179,6 +214,57 @@ func (c Runtime) RecoveryTimeout() time.Duration {
 		return 5 * time.Second
 	}
 	return time.Duration(c.RecoveryTimeoutSeconds) * time.Second
+}
+
+// KVTTLSweepEnabled 表示是否启用 WorkerPrefix TTL 兜底回收。未配置时默认开启。
+func (c Runtime) KVTTLSweepEnabled() bool {
+	return c.KVPrefixTTLEnabled == nil || *c.KVPrefixTTLEnabled
+}
+
+// KVPrefixTTL 是单个 WorkerPrefix 在没有任何刷新时的最长存活时间，默认 24 小时。
+//
+// 它只用于回收「BlockRemoved 丢失」留下的孤立 PrefixHash，因此可以设得很长：
+// 仍被访问的热前缀由 mark-sweep 的祖先保护规则留存，不依赖 TTL 刷新。
+func (c Runtime) KVPrefixTTL() time.Duration {
+	if c.KVPrefixTTLSeconds <= 0 {
+		return 24 * time.Hour
+	}
+	return time.Duration(c.KVPrefixTTLSeconds) * time.Second
+}
+
+// KVTTLSweepInterval 是后台 mark-sweep 的触发周期，默认 1 小时。
+func (c Runtime) KVTTLSweepInterval() time.Duration {
+	if c.KVTTLSweepIntervalSeconds <= 0 {
+		return time.Hour
+	}
+	return time.Duration(c.KVTTLSweepIntervalSeconds) * time.Second
+}
+
+// KVLRUEvictEnabled 表示是否启用 Worker 级 LRU 淘汰。未配置时默认开启：
+// 关闭它会静默失去全局 hash 块数的内存兜底。
+func (c Runtime) KVLRUEvictEnabled() bool {
+	return c.KVLRUEnabled == nil || *c.KVLRUEnabled
+}
+
+// KVLRUMax 是全局 hash 块数的高水位 x，默认一亿。
+func (c Runtime) KVLRUMax() int {
+	if c.KVLRUMaxHashes <= 0 {
+		return 100_000_000
+	}
+	return c.KVLRUMaxHashes
+}
+
+// KVLRUMargin 是滞回带 a，默认 5 万。
+func (c Runtime) KVLRUMargin() int {
+	if c.KVLRUEvictMargin <= 0 {
+		return 50_000
+	}
+	return c.KVLRUEvictMargin
+}
+
+// KVLRUEvictTarget 返回淘汰停止线 x-a：LRU 淘汰会清理到全局块数不高于该值。
+func (c Runtime) KVLRUEvictTarget() int {
+	return c.KVLRUMax() - c.KVLRUMargin()
 }
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }

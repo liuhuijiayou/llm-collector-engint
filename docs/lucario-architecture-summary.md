@@ -36,7 +36,7 @@ Lucario 不直接连接推理引擎。SGLang 通过 ZMQ PUB 产生 KV Cache 事�
 
 ## 4. 一致性与失败处理
 
-Redis 是 best-effort checkpoint，不再与 Kafka committed offset 建立 `C ≤ R` 水位。崩溃后允许恢复到最近完整 generation；缺失 Store 表现为 false negative，旧 Remove 依赖后续 Placement TTL 收敛。
+Redis 是 best-effort checkpoint，不再与 Kafka committed offset 建立 `C ≤ R` 水位。崩溃后允许恢复到最近完整 generation；缺失 Store 表现为 false negative，旧 Remove 依赖后续事件或 Clear 收敛，长期泄漏由 WorkerPrefix TTL mark-sweep 兜底回收。
 
 - Redis 快照失败只告警，内存更新与 Kafka 消费继续推进。
 - 协议或不可重试数据错误返回 Drop 并提交；部分领域冲突会将对应 rank 标记为 stale。
@@ -54,4 +54,4 @@ Redis 是 best-effort checkpoint，不再与 Kafka committed offset 建立 `C �
 - `MatchPrefix` 查询算法尚未实现，也未对外暴露为 HTTP `/v1` 或 gRPC RPC。
 - Metrics 领域 handler 在该文档口径下仍为空实现。
 - 每个 model 的 mutation mutex 会串行化该 model 的写入。
-- Placement TTL 尚未实现。
+- Placement TTL 已实现为 WorkerPrefix 粒度的后台 mark-sweep，详见 consistency.md 第 7 节。

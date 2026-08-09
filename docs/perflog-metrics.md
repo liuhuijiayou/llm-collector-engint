@@ -32,6 +32,22 @@ Worker/Pod 维度下钻走 slog（`kv msg sample`、`kv cache model stats`）。
 | `cache.hashes.total` | 全局 hash 块总数 | 无 |
 | `cache.workers.total` | 全局 Worker 总数 | 无 |
 
+### WorkerPrefix TTL 兜底回收
+
+由 `StartTTLSweeper` 的周期 tick（默认 1 小时）上报，不在事件热路径上计算。
+机制说明见 `docs/consistency.md` 第 7 节。
+
+| Metric | 语义 | Tags |
+| --- | --- | --- |
+| `cache.ttl.evicted` | 本轮回收的孤立 PrefixHash 数 | `model`, `role` |
+| `cache.ttl.protected` | 过期但因存在新鲜后代而保留的数量 | `model`, `role` |
+| `cache.ttl.sweep_cost_us` | 单轮 mark-sweep 耗时（微秒） | 无 |
+
+`cache.ttl.evicted` **正常应恒为 0**；持续非零说明 `BlockRemoved` 事件在丢失，
+是幽灵 PrefixHash 泄漏的直接证据，建议配置告警。`cache.ttl.protected` 反映
+「热前缀 UpdatedAt 不会被刷新」这一引擎行为的实际规模，可用于校验 TTL 取值。
+Worker 维度下钻走 slog（`kv prefix TTL evicted orphan hashes`）。
+
 ### gRPC 查询
 
 统一由 `recordRPC` 在 RPC handler defer 中上报，覆盖参数校验失败等非 2xx 路径。
