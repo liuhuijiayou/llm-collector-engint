@@ -181,7 +181,20 @@ func instanceFromPod(pod *corev1.Pod, portEnvKey string) *Instance {
 	if len(parts) >= 2 {
 		dc = parts[1]
 	}
-	return &Instance{ModelName: modelName, Address: address, Protocol: "http", Namespace: pod.Namespace, Name: pod.Name, PodUID: string(pod.UID), Labels: labels, DC: dc}
+	// PodIP 与 Role 在此一次性填好，下游（kvcache）直接读字段，无需每条
+	// Kafka 消息都再从 Address 拆 IP、从 Labels 解析角色。
+	return &Instance{
+		ModelName: modelName,
+		Address:   address,
+		PodIP:     pod.Status.PodIP,
+		Role:      scheduleRoleFromLabels(labels),
+		Protocol:  "http",
+		Namespace: pod.Namespace,
+		Name:      pod.Name,
+		PodUID:    string(pod.UID),
+		Labels:    labels,
+		DC:        dc,
+	}
 }
 
 func inferenceMetadata(pod *corev1.Pod) (map[string]string, error) {

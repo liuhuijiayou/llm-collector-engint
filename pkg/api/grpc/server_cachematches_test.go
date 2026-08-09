@@ -42,7 +42,7 @@ func TestQueryCacheMatchesReturnsUnavailableWhenModelNotFound(t *testing.T) {
 		ModelService: "model-a",
 		RequestId:    "req-1",
 		Role:         pb.ScheduleRole_SCHEDULE_ROLE_PD,
-		BlockHashes:  []uint64{1, 2, 3},
+		BlockHashes:  []int64{1, 2, 3},
 		Candidates: []*pb.CacheCandidate{
 			{PodIp: "worker-0", RankId: 0},
 		},
@@ -128,7 +128,7 @@ func TestToPrefixHashes(t *testing.T) {
 	if got := toPrefixHashes(nil); got != nil {
 		t.Fatalf("toPrefixHashes(nil) = %+v, want nil", got)
 	}
-	got := toPrefixHashes([]uint64{1, 2, 3})
+	got := toPrefixHashes([]int64{1, 2, 3})
 	want := []kvcache.PrefixHash{1, 2, 3}
 	if len(got) != len(want) {
 		t.Fatalf("toPrefixHashes length = %d, want %d", len(got), len(want))
@@ -142,7 +142,7 @@ func TestToPrefixHashes(t *testing.T) {
 
 func TestToQueryCacheMatchesResponse(t *testing.T) {
 	t.Run("empty matches yields MISS", func(t *testing.T) {
-		response := toQueryCacheMatchesResponse(kvcache.CacheMatchResult{}, []uint64{1, 2})
+		response := toQueryCacheMatchesResponse(kvcache.CacheMatchResult{}, []int64{1, 2})
 		if response.GetStatus() != pb.QueryStatus_QUERY_STATUS_MISS {
 			t.Fatalf("status = %v, want MISS", response.GetStatus())
 		}
@@ -151,33 +151,31 @@ func TestToQueryCacheMatchesResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("all-zero matches yields MISS", func(t *testing.T) {
+	t.Run("all-zero matches yields MISS and filters zero-hit entries", func(t *testing.T) {
 		result := kvcache.CacheMatchResult{Matches: []kvcache.CacheMatch{
 			{PodIP: "worker-0", RankID: 0, MatchedBlocks: 0},
 			{PodIP: "worker-1", RankID: 0, MatchedBlocks: 0},
 		}}
-		response := toQueryCacheMatchesResponse(result, []uint64{1, 2, 3})
+		response := toQueryCacheMatchesResponse(result, []int64{1, 2, 3})
 		if response.GetStatus() != pb.QueryStatus_QUERY_STATUS_MISS {
 			t.Fatalf("status = %v, want MISS", response.GetStatus())
 		}
-		if len(response.GetMatches()) != 2 {
-			t.Fatalf("matches = %v, want 2 entries", response.GetMatches())
-		}
-		for _, match := range response.GetMatches() {
-			if match.GetMatchedBlocks() != 0 || match.GetHitRate() != 0 {
-				t.Errorf("match %+v: expected zero blocks and hit rate", match)
-			}
+		if len(response.GetMatches()) != 0 {
+			t.Fatalf("matches = %v, want empty after filtering zero-hit entries", response.GetMatches())
 		}
 	})
 
-	t.Run("any hit yields OK with hit rate", func(t *testing.T) {
+	t.Run("any hit yields OK with hit rate and filters zero-hit entries", func(t *testing.T) {
 		result := kvcache.CacheMatchResult{Matches: []kvcache.CacheMatch{
 			{PodIP: "worker-0", RankID: 0, MatchedBlocks: 2},
 			{PodIP: "worker-1", RankID: 0, MatchedBlocks: 0},
 		}}
-		response := toQueryCacheMatchesResponse(result, []uint64{1, 2, 3, 4})
+		response := toQueryCacheMatchesResponse(result, []int64{1, 2, 3, 4})
 		if response.GetStatus() != pb.QueryStatus_QUERY_STATUS_OK {
 			t.Fatalf("status = %v, want OK", response.GetStatus())
+		}
+		if len(response.GetMatches()) != 1 {
+			t.Fatalf("matches = %d, want 1 after filtering zero-hit entry", len(response.GetMatches()))
 		}
 		if response.GetMatches()[0].GetMatchedBlocks() != 2 || response.GetMatches()[0].GetHitRate() != 0.5 {
 			t.Errorf("first match = %+v, want 2 blocks / 0.5 hit rate", response.GetMatches()[0])

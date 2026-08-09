@@ -42,7 +42,7 @@ message QueryCacheMatchesRequest {
   ScheduleRole role = 4;
 
   // 请求按照 SGLang Page Size 计算得到的前缀 Block Hash。
-  repeated uint64 block_hashes = 5;
+  repeated int64 block_hashes = 5;
 
   // 请求 Token 总数。
   int32 token_count = 6;

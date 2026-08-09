@@ -295,7 +295,7 @@ type QueryCacheMatchesRequest struct {
 	// 查询的 Worker 角色。
 	Role ScheduleRole `protobuf:"varint,4,opt,name=role,proto3,enum=lucario.ScheduleRole" json:"role,omitempty"`
 	// 请求按照 SGLang Page Size 计算得到的前缀 Block Hash。
-	BlockHashes []uint64 `protobuf:"varint,5,rep,packed,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"`
+	BlockHashes []int64 `protobuf:"varint,5,rep,packed,name=block_hashes,json=blockHashes,proto3" json:"block_hashes,omitempty"`
 	// 请求 Token 总数。
 	TokenCount int32 `protobuf:"varint,6,opt,name=token_count,json=tokenCount,proto3" json:"token_count,omitempty"`
 	// 参与本次命中查询的候选 Worker。
@@ -362,7 +362,7 @@ func (x *QueryCacheMatchesRequest) GetRole() ScheduleRole {
 	return ScheduleRole_SCHEDULE_ROLE_UNSPECIFIED
 }
 
-func (x *QueryCacheMatchesRequest) GetBlockHashes() []uint64 {
+func (x *QueryCacheMatchesRequest) GetBlockHashes() []int64 {
 	if x != nil {
 		return x.BlockHashes
 	}
@@ -606,7 +606,7 @@ const file_lucario_proto_rawDesc = "" +
 	"\rmodel_service\x18\x02 \x01(\tR\fmodelService\x12\x15\n" +
 	"\x06app_id\x18\x03 \x01(\tR\x05appId\x12)\n" +
 	"\x04role\x18\x04 \x01(\x0e2\x15.lucario.ScheduleRoleR\x04role\x12!\n" +
-	"\fblock_hashes\x18\x05 \x03(\x04R\vblockHashes\x12\x1f\n" +
+	"\fblock_hashes\x18\x05 \x03(\x03R\vblockHashes\x12\x1f\n" +
 	"\vtoken_count\x18\x06 \x01(\x05R\n" +
 	"tokenCount\x127\n" +
 	"\n" +

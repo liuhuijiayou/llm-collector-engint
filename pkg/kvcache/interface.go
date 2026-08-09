@@ -1,6 +1,9 @@
 package kvcache
 
-import "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
+import (
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
+)
 
 // Applier 是 Layer D 的直接内存提交能力。
 type Applier interface {
@@ -8,16 +11,15 @@ type Applier interface {
 	ClearRank(modelName string, worker WorkerKey) (StagedDelta, error)
 }
 
-// ScheduleRole 标识候选 Worker 在调度中的角色，与 gRPC 协议 ScheduleRole 对应。
-type ScheduleRole int
+type ScheduleRole = discovery.ScheduleRole
 
 const (
 	// ScheduleRoleUnspecified 表示未指定 Worker 角色。
-	ScheduleRoleUnspecified ScheduleRole = iota
+	ScheduleRoleUnspecified = discovery.ScheduleRoleUnspecified
 	// ScheduleRolePD 表示 P&D 同机 Worker。
-	ScheduleRolePD
+	ScheduleRolePD = discovery.ScheduleRolePD
 	// ScheduleRolePrefill 表示 PD 分离场景中的 Prefill Worker。
-	ScheduleRolePrefill
+	ScheduleRolePrefill = discovery.ScheduleRolePrefill
 )
 
 // CacheCandidate 是参与 KV Cache 命中查询的候选 Worker。

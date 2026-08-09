@@ -1,0 +1,106 @@
+package kvcache
+
+import (
+	"context"
+	"log/slog"
+	"sort"
+	"time"
+)
+
+// WorkerStats 是单个 worker 的统计快照。
+type WorkerStats struct {
+	Worker   WorkerKey
+	Prefixes int
+}
+
+// ModelStats 是单个 (ModelName, Role) 分片的统计快照。
+type ModelStats struct {
+	ModelName   string
+	Role        ScheduleRole
+	WorkerCount int
+	TotalHashes int
+	Workers     []WorkerStats
+}
+
+// Stats 返回整个 Cache 的统计快照，按 ModelName+Role 排序保证输出稳定。
+func (c *Cache) Stats() []ModelStats {
+	var result []ModelStats
+	c.models.Range(func(key, value any) bool {
+		modelKey := key.(ModelKey)
+		model := value.(*ModelCache)
+		model.lifecycleMu.RLock()
+		ms := ModelStats{
+			ModelName: modelKey.ModelName,
+			Role:      modelKey.Role,
+		}
+		model.workers.Range(func(k, v any) bool {
+			worker := k.(WorkerKey)
+			state := v.(*WorkerState)
+			state.mu.RLock()
+			count := len(state.prefixes)
+			state.mu.RUnlock()
+			ms.Workers = append(ms.Workers, WorkerStats{Worker: worker, Prefixes: count})
+			ms.TotalHashes += count
+			return true
+		})
+		model.lifecycleMu.RUnlock()
+		ms.WorkerCount = len(ms.Workers)
+		// 按 PodIP+RankID 排序，保证每次输出顺序一致。
+		sort.Slice(ms.Workers, func(i, j int) bool {
+			if ms.Workers[i].Worker.PodIP != ms.Workers[j].Worker.PodIP {
+				return ms.Workers[i].Worker.PodIP < ms.Workers[j].Worker.PodIP
+			}
+			return ms.Workers[i].Worker.RankID < ms.Workers[j].Worker.RankID
+		})
+		result = append(result, ms)
+		return true
+	})
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].ModelName != result[j].ModelName {
+			return result[i].ModelName < result[j].ModelName
+		}
+		return result[i].Role < result[j].Role
+	})
+	return result
+}
+
+// StartStatsLogger 启动一个后台 goroutine，每 interval 打印一次 Cache 统计。
+// 返回的 cancel 函数可用于提前停止；通常随进程生命周期运行，由 ctx 控制退出。
+func StartStatsLogger(ctx context.Context, cache *Cache, interval time.Duration) {
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				logCacheStats(cache)
+			}
+		}
+	}()
+}
+
+func logCacheStats(cache *Cache) {
+	stats := cache.Stats()
+	totalWorkers := 0
+	totalHashes := 0
+	for _, ms := range stats {
+		totalWorkers += ms.WorkerCount
+		totalHashes += ms.TotalHashes
+	}
+	slog.Info("kv cache stats summary",
+		"total_models", len(stats),
+		"total_workers", totalWorkers,
+		"total_hashes", totalHashes,
+	)
+	for _, ms := range stats {
+		slog.Info("kv cache model stats",
+			"model", ms.ModelName,
+			"role", ms.Role,
+			"worker_count", ms.WorkerCount,
+			"total_hashes", ms.TotalHashes,
+			"workers", ms.Workers,
+		)
+	}
+}

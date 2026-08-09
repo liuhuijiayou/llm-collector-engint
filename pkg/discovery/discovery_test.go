@@ -17,7 +17,7 @@ func TestInstanceFromPod(t *testing.T) {
 	pod.Annotations[assignedReplicaAnnotation] = "3"
 
 	instance := instanceFromPod(pod, defaultPortEnvKey)
-	if instance == nil || instance.ModelName != "model-a" || instance.Address != "10.0.0.1:9000" || instance.Protocol != "http" || instance.Namespace != "default" || instance.Name != "pod-a" || instance.NamespacedName() != "default/pod-a" || instance.DC != "SH" || instance.DPRank != nil {
+	if instance == nil || instance.ModelName != "model-a" || instance.Address != "10.0.0.1:9000" || instance.PodIP != "10.0.0.1" || instance.Role != ScheduleRoleUnspecified || instance.Protocol != "http" || instance.Namespace != "default" || instance.Name != "pod-a" || instance.NamespacedName() != "default/pod-a" || instance.DC != "SH" || instance.DPRank != nil {
 		t.Fatalf("instanceFromPod() = %+v", instance)
 	}
 	wantLabels := map[string]string{
@@ -147,6 +147,36 @@ func TestPodChanged(t *testing.T) {
 	newPod.Labels[modelServiceNameLabel] = "model-b"
 	if !podChanged(oldPod, newPod) {
 		t.Fatal("model label change not detected")
+	}
+}
+
+func TestInstanceFromPodDerivesRoleFromLabel(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		label string
+		want  ScheduleRole
+	}{
+		{"missing label defaults to unspecified", "", ScheduleRoleUnspecified},
+		{"prefill label maps to prefill role", PrefillInstance, ScheduleRolePrefill},
+		{"decode label maps to pd role", DecodeInstance, ScheduleRolePD},
+		{"unknown non-empty label maps to pd role", "something-else", ScheduleRolePD},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pod := validPod("pod-"+test.name, "10.0.0.9")
+			if test.label != "" {
+				pod.Labels[InstanceLabel] = test.label
+			}
+			instance := instanceFromPod(pod, defaultPortEnvKey)
+			if instance == nil {
+				t.Fatalf("instanceFromPod() = nil")
+			}
+			if instance.Role != test.want {
+				t.Errorf("Role = %v, want %v", instance.Role, test.want)
+			}
+			if instance.PodIP != "10.0.0.9" {
+				t.Errorf("PodIP = %q, want %q", instance.PodIP, "10.0.0.9")
+			}
+		})
 	}
 }
 

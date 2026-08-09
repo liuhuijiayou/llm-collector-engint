@@ -4,17 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 )
 
 // PrefixHash 是从根或已有 Parent 到当前 block 的累计前缀 Hash。
 // 它对应 BlockStored.hashes 中的元素，也由请求侧使用相同算法生成。
 type PrefixHash int64
 
-// WorkerKey 标识一个独立的 KV Cache worker/rank。
+// WorkerKey 标识一个独立的 KV Cache worker/rank，与 gRPC 协议 CacheCandidate
+// 的 (pod_ip, rank_id) 一一对应。
 //
-// PodIP 是 Worker 所在 Pod 的 IP，来自 Kafka 消息的 InstanceName 字段（由
-// collector 按 cluster_name + pod_uid 规范化生成）。
-// RankID 是该实例上的 attention data-parallel rank，来自 SGLang payload 中的
+// PodIP 是 Worker 所在 Pod 的真实 IP（如 "1.0.1.1"），由 discovery 按
+// (ClusterName, PodUID) 反查 Instance.Address 取 host 部分得到。
+// RankID 是该实例上的 attention data-parallel rank，来自 SGLang payload 的
 // attn_dp_rank，与 gRPC 协议的 rank_id 字段一致。
 type WorkerKey struct {
 	PodIP  string
@@ -79,20 +82,23 @@ func validateModelName(modelName string) error {
 }
 
 // InstanceLabel 是 Kubernetes Pod 上标记 Worker 角色的标签键。
-const InstanceLabel = "wanqing.inference.instance/role"
+//
+// 定义已迁移到 discovery 包（discovery.InstanceLabel），这里通过常量别名
+// 重新导出，保持下游（如 pkg/consumer 测试）引用 kvcache.InstanceLabel 稳定。
+const InstanceLabel = discovery.InstanceLabel
 
 const (
 	// PrefillInstance 标记 PD 分离场景中的 Prefill Worker。
-	PrefillInstance = "prefill"
+	PrefillInstance = discovery.PrefillInstance
 	// DecodeInstance 标记 PD 分离场景中的 Decode Worker。
-	DecodeInstance = "decode"
+	DecodeInstance = discovery.DecodeInstance
 )
 
 // ScheduleRoleFromInstance 根据 Pod 上的 InstanceLabel 推断 Worker 的调度角色。
 //
-// 判断标准与上层一致：标签值为 prefill → ScheduleRolePrefill；
-// 标签值为 decode 或其他非空值 → ScheduleRolePD（P&D 同机）；
-// 标签缺失时回退到 ScheduleRoleUnspecified，由调用方决定是否接受。
+// 角色推断已下沉到 discovery 并在 instanceFromPod 时一次性填入 Instance.Role，
+// 下游应直接读 instance.Role；本函数保留为薄封装，供尚未持有 Instance、
+// 只有 Labels 的调用方使用。
 func ScheduleRoleFromInstance(labels map[string]string) ScheduleRole {
 	switch labels[InstanceLabel] {
 	case PrefillInstance:
