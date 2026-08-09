@@ -13,6 +13,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	grpcgo "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,10 +40,13 @@ func (s *Server) Register(server *grpcgo.Server) {
 func (s *Server) SetActive(active bool) { s.active.Store(active) }
 
 func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurrentEngineMetricsRequest) (*pb.GetCurrentEngineMetricsResponse, error) {
+	start := time.Now()
+	rpcStatus, model := "invalid_argument", ""
+	defer func() { recordRPC("GetCurrentEngineMetrics", rpcStatus, model, start) }()
 	if request == nil {
 		return nil, status.Error(codes.InvalidArgument, "model is required")
 	}
-	model := request.GetModel()
+	model = request.GetModel()
 	if model == "" {
 		return nil, status.Error(codes.InvalidArgument, "model is required")
 	}
@@ -60,6 +64,7 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 		}
 		response.Instances = append(response.Instances, item)
 	}
+	rpcStatus = "ok"
 	return response, nil
 }
 
@@ -74,13 +79,18 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 // WorkerState 时自然得到 0 命中。candidates 为空时 Service 会枚举该角色
 // 分片下全部 worker。
 func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatchesRequest) (*pb.QueryCacheMatchesResponse, error) {
+	start := time.Now()
+	rpcStatus, model := "invalid_argument", ""
+	defer func() { recordRPC("QueryCacheMatches", rpcStatus, model, start) }()
 	if request == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
-	if request.GetModelService() == "" {
+	model = request.GetModelService()
+	if model == "" {
 		return nil, status.Error(codes.InvalidArgument, "model_service is required")
 	}
 	if s.kvcache == nil {
+		rpcStatus = "unavailable"
 		return &pb.QueryCacheMatchesResponse{
 			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
 			Reason: "kv cache service is not available",
@@ -97,7 +107,6 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 		"candidates_raw", len(request.GetCandidates()),
 		"candidates", len(candidates))
 
-	start := time.Now()
 	result, err := s.kvcache.MatchPrefixByRole(
 		request.GetModelService(),
 		toKVScheduleRole(request.GetRole()),
@@ -105,6 +114,7 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 		candidates,
 	)
 	if err != nil {
+		rpcStatus = "unavailable"
 		slog.Info("QueryCacheMatches response",
 			"model_service", request.GetModelService(),
 			"status", pb.QueryStatus_QUERY_STATUS_UNAVAILABLE.String(),
@@ -116,6 +126,10 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 		}, nil
 	}
 	response := toQueryCacheMatchesResponse(result, blockHashes)
+	rpcStatus = "ok"
+	if response.GetStatus() == pb.QueryStatus_QUERY_STATUS_MISS {
+		rpcStatus = "miss"
+	}
 	slog.Info("QueryCacheMatches response",
 		"model_service", request.GetModelService(),
 		"status", response.GetStatus().String(),
@@ -204,6 +218,17 @@ func toQueryCacheMatchesResponse(result kvcache.CacheMatchResult, blockHashes []
 		response.Status = pb.QueryStatus_QUERY_STATUS_MISS
 	}
 	return response
+}
+
+// recordRPC 上报一次 RPC 的耗时与请求计数。
+func recordRPC(rpc, rpcStatus, model string, start time.Time) {
+	tags := []perf.Tag{
+		{Key: perf.TagRPC, Value: rpc},
+		{Key: perf.TagStatus, Value: rpcStatus},
+		{Key: perf.TagModel, Value: model},
+	}
+	perf.Record(perf.MetricRPCCostUS, int(time.Since(start).Microseconds()), tags...)
+	perf.Record(perf.MetricRPCCount, 1, tags...)
 }
 
 func load1(metrics map[string]events.MetricFamily) *float64 {

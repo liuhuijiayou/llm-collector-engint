@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sort"
 	"time"
+
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 )
 
 // WorkerStats 是单个 worker 的统计快照。
@@ -88,7 +90,19 @@ func logCacheStats(cache *Cache) {
 	for _, ms := range stats {
 		totalWorkers += ms.WorkerCount
 		totalHashes += ms.TotalHashes
+		maxWorkerHashes := 0
+		for _, w := range ms.Workers {
+			if w.Prefixes > maxWorkerHashes {
+				maxWorkerHashes = w.Prefixes
+			}
+		}
+		tags := []perf.Tag{{Key: perf.TagModel, Value: ms.ModelName}, roleTag(ms.Role)}
+		perf.Record(perf.MetricCacheModelWorkers, ms.WorkerCount, tags...)
+		perf.Record(perf.MetricCacheModelHashes, ms.TotalHashes, tags...)
+		perf.Record(perf.MetricCacheWorkerHashesMax, maxWorkerHashes, tags...)
 	}
+	perf.Record(perf.MetricCacheHashesTotal, totalHashes)
+	perf.Record(perf.MetricCacheWorkersTotal, totalWorkers)
 	slog.Info("kv cache stats summary",
 		"total_models", len(stats),
 		"total_workers", totalWorkers,
@@ -102,5 +116,17 @@ func logCacheStats(cache *Cache) {
 			"total_hashes", ms.TotalHashes,
 			"workers", ms.Workers,
 		)
+	}
+}
+
+// roleTag 把调度角色转成低基数 tag 值。
+func roleTag(role ScheduleRole) perf.Tag {
+	switch role {
+	case ScheduleRolePD:
+		return perf.Tag{Key: perf.TagRole, Value: "pd"}
+	case ScheduleRolePrefill:
+		return perf.Tag{Key: perf.TagRole, Value: "prefill"}
+	default:
+		return perf.Tag{Key: perf.TagRole, Value: "unspecified"}
 	}
 }

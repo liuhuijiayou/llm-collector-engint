@@ -13,6 +13,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -242,6 +243,7 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	if err != nil {
 		return preparedEvent{dropErr: err}
 	}
+	perf.Record(perf.MetricKafkaMsgCount, 1, perf.Tag{Key: perf.TagEventType, Value: envelope.Type})
 	switch envelope.Type {
 	case events.TypeKV:
 		var msg events.KafkaKVEventMessage
