@@ -25,6 +25,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvsnapshot"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/leader"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/kess"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -161,6 +162,9 @@ func run() error {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 	logLevel.Set(cfg.SlogLevel())
+
+	perf.SetTestNamespace(cfg.PerfUseTestNamespace())
+
 	if err := startupCtx.Err(); err != nil {
 		return fmt.Errorf("service startup: %w", err)
 	}

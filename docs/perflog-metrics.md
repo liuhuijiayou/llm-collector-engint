@@ -1,9 +1,63 @@
 # Lucario Perf 指标
 
 Lucario 的 perf 指标通过 `pkg/perf` 上报（`perf.Record`，底层复用
-`infra-framework-go.git/perflog.Log6`，namespace 取 `PERFLOG_NAMESPACE` 环境变量）。
-设计参照 rayquaza 的 `utils.Record` 范式：值为 int（耗时用微秒），tag 最多 6 个，
-常量集中定义在 `pkg/perf/metrics.go`。
+`infra-framework-go.git/perflog.Log6`，namespace 由 kconf
+`perf_namespace_test` 切换，见下文「namespace 切换」）。设计参照 rayquaza 的
+`utils.Record` 范式：值为 int（耗时用微秒），tag 最多 6 个，常量集中定义在
+`pkg/perf/metrics.go`。
+
+## 聚合语义（重要）
+
+`perf.Record` 的 `value` 是**瞬时值**——单次打点那一刻的读数，perflog 以行式
+存储把每条 `Record` 落成一行。**它不是累计计数器**：`sum` / `avg` / `max` /
+`last` 的选择取决于 metric 自身语义，错用聚合会得到误导性结论。下表给出每个
+metric 的正确聚合方式：
+
+| Metric | 语义类型 | 推荐聚合 | 备注 |
+| --- | --- | --- | --- |
+| `kafka.msg.count` | counter | `sum(value)` | 每条 record +1；`sum` 得窗口总量 |
+| `kv.event.count` | counter (per-batch) | `sum(value)` 总量 / `avg(value)` 批大小 | 每条打点 = 该 batch 的事件数 |
+| `rpc.count` | counter | `sum(value)` | 每个 RPC +1 |
+| `rpc.cost_us` | duration | `avg(value)` / `quantile` | 单次 RPC 耗时；`sum` 无意义 |
+| `cache.ttl.evicted` | counter (per-sweep) | `sum(value)` | 每轮 mark-sweep 的回收数；`sum` 得窗口总量 |
+| `cache.ttl.protected` | counter (per-sweep) | `sum(value)` | 同上 |
+| `cache.ttl.sweep_cost_us` | duration | `avg(value)` / `max(value)` | 单轮 sweep 耗时 |
+| `cache.lru.evicted_workers` | counter (per-cycle) | `sum(value)` | 每轮 LRU 检查的淘汰数 |
+| `cache.lru.evicted_hashes` | counter (per-cycle) | `sum(value)` | 同上 |
+| `cache.lru.check_cost_us` | duration | `avg(value)` / `max(value)` | 单轮 LRU 检查耗时 |
+| `cache.model.workers` | gauge | `avg(value)` / `last(value)` | 采样时刻的 Worker 数 |
+| `cache.model.hashes` | gauge | `avg(value)` / `last(value)` | 采样时刻的 hash 块数 |
+| `cache.worker.hashes.max` | gauge (per-tick max) | `avg(value)` 倾斜均值 / `max(value)` 历史最热 | `.max` 指跨 Worker 取 max，**不是**历史最大；历史最大要 `max(value)` |
+| `cache.hashes.total` | gauge | `avg(value)` / `last(value)` | 采样时刻全局 hash 块总数 |
+| `cache.workers.total` | gauge | `avg(value)` / `last(value)` | 采样时刻全局 Worker 总数 |
+
+### 命名陷阱
+
+- **`*.count` 后缀**：`kafka.msg.count` / `kv.event.count` / `rpc.count` 名字像
+  累计计数器，但 perflog 是行式存储，每条 `Record` 是一次瞬时打点（delta）。
+  读单行 `value` 没意义，要 `sum` 才得到窗口总量。
+- **`cache.worker.hashes.max`**：`.max` 是「该分片内跨 Worker 取 max」（倾斜
+  检测），不是「窗口内历史最大」。历史最大要 `max(value)`。
+- **`cache.ttl.evicted` / `cache.lru.evicted_*`**：名字像「累计被回收数」，
+  实际是「本轮被回收数」（per-cycle delta）。`avg` 会得到接近 0 的值，告警
+  失效；告警用 `sum(value) > 0` 或 `max(value) > 0`。
+
+### Tag 一致性
+
+`cache.ttl.evicted` / `cache.ttl.protected` 带 `model, role` tag，可下钻到分片；
+`cache.lru.evicted_workers` / `cache.lru.evicted_hashes` 无 tag——LRU 淘汰是
+**全局跨 model** 选最冷 Worker，无法自然归因到单一 (model, role)，故只上报全局
+总量，按 model 归因走 slog（`kv cache LRU evicted worker hashes`）。
+
+## namespace 切换
+
+`pkg/perf` 默认上报到生产 namespace `public.cloud.lucario`。kconf 配置
+`perf_namespace_test: true` 后，进程启动时 `cmd/lucario/main.go` 调用
+`perf.SetTestNamespace(true)`，切到 `public.cloud.lucario.test`，把压测/灰度
+产生的脏数据隔离到独立的 grafana 数据源。切回生产只需删掉该字段或置 false。
+
+> 注意：`SetTestNamespace` 必须在任何 `perf.Record` 调用前执行；`main.go` 在
+> `config.Load()` 之后、构造任何子组件之前调用，保证此约束。
 
 ## Tag 约束
 
