@@ -74,6 +74,9 @@ var ErrInvalidModelName = errors.New("invalid model name")
 // Lucario 尚未从 Kafka 收到该模型的任何 KV 事件，或对应角色分片尚未建立。
 var ErrModelNotFound = errors.New("model not found")
 
+// ErrInvalidRole 表示调用方提供的 ScheduleRole 不合法（如未指定）。
+var ErrInvalidRole = errors.New("invalid schedule role")
+
 func validateModelName(modelName string) error {
 	if modelName == "" {
 		return ErrInvalidModelName

@@ -2,12 +2,11 @@
 package perf
 
 import (
-	"os"
-
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/perflog"
 )
 
-var namespace = os.Getenv("PERFLOG_NAMESPACE")
+const namespace = "public.cloud.lucario"
+const BizDef = "public"
 
 // Tag 是单条指标的一个维度键值对。
 type Tag struct {
@@ -23,5 +22,5 @@ func Record(metric string, value int, tags ...Tag) {
 		}
 		return tags[i].Key + "=" + tags[i].Value
 	}
-	perflog.Log6("public", namespace, metric, tag(0), tag(1), tag(2), tag(3), tag(4), tag(5), uint64(value))
+	perflog.Log6(BizDef, namespace, metric, tag(0), tag(1), tag(2), tag(3), tag(4), tag(5), uint64(value))
 }

@@ -1,6 +1,8 @@
 package kvcache
 
 import (
+	"time"
+
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvevent"
 )
@@ -48,12 +50,49 @@ type CacheMatchResult struct {
 	Matches []CacheMatch
 }
 
+// BlockQuery 是 Block 枚举查询的入参。
+//
+// ModelName 与 Role 必填（Role 不允许 ScheduleRoleUnspecified）；PodIP 与
+// RankID 为可选过滤器，未提供时返回该粒度下全部数据。RankID 用 *int 表示，
+// nil 表示不过滤，避免 rank=0 被误判为未指定。
+type BlockQuery struct {
+	ModelName string
+	Role      ScheduleRole
+	PodIP     string
+	RankID    *int
+}
+
+// BlockDetail 是单个 Block 的明细快照。
+type BlockDetail struct {
+	Hash       PrefixHash
+	ParentHash *PrefixHash
+	Media      []string
+	UpdatedAt  time.Time
+}
+
+// WorkerBlocks 是单个 Worker 持有的 Block 明细集合。
+type WorkerBlocks struct {
+	Worker      WorkerKey
+	TotalBlocks int
+	Blocks      []BlockDetail
+}
+
+// BlockQueryResult 是一次 Block 枚举查询的结果。
+type BlockQueryResult struct {
+	Workers        []WorkerBlocks
+	ReturnedBlocks int
+}
+
 // PrefixReader 保留 Layer D 查询接口；当前实现固定返回空结果。
 type PrefixReader interface {
 	MatchPrefix(modelName string, hashes []PrefixHash) PrefixMatchResult
 	// MatchPrefixByRole 按角色查询候选 Worker 的 KV Cache 精准命中情况。
 	// 返回 ErrModelNotFound 表示按 (ModelName, Role) 未找到任何模型分片。
 	MatchPrefixByRole(modelName string, role ScheduleRole, hashes []PrefixHash, candidates []CacheCandidate) (CacheMatchResult, error)
+	// ListBlocks 枚举指定 Model/Role/Pod/Rank 范围内 Worker 持有的全部 Block 明细。
+	// 不刷新 Worker 的 lastAccess，避免干扰 LRU 淘汰序。ModelNotFound 表示
+	// 按 (ModelName, Role) 未找到任何模型分片。
+	ListBlocks(query BlockQuery) (BlockQueryResult, error)
 }
 
 // Sink 是 Layer E 对 Layer D 暴露的持久化能力。

@@ -3,6 +3,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"strconv"
@@ -136,6 +137,124 @@ func (s *Server) QueryCacheMatches(_ context.Context, request *pb.QueryCacheMatc
 		"matches", len(response.GetMatches()),
 		"elapsed", time.Since(start))
 	return response, nil
+}
+
+// ListCacheBlocks 枚举指定 Model/Role/Pod/Rank 范围内 Worker 持有的全部 Block 明细。
+//
+// 参数校验在 RPC 层完成：model_service 与 role 必填（role 不允许 UNSPECIFIED），
+// rank_id 指定时 pod_ip 必须同时给出。Service 返回 ErrModelNotFound 或结果为空时
+// 返回 MISS；Service 不可用或其他错误返回 UNAVAILABLE。
+func (s *Server) ListCacheBlocks(_ context.Context, request *pb.ListCacheBlocksRequest) (*pb.ListCacheBlocksResponse, error) {
+	start := time.Now()
+	rpcStatus, model := "invalid_argument", ""
+	defer func() { recordRPC("ListCacheBlocks", rpcStatus, model, start) }()
+	if request == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	model = request.GetModelService()
+	if model == "" {
+		return nil, status.Error(codes.InvalidArgument, "model_service is required")
+	}
+	role := request.GetRole()
+	if role == pb.ScheduleRole_SCHEDULE_ROLE_UNSPECIFIED {
+		return nil, status.Error(codes.InvalidArgument, "role is required")
+	}
+	podIP := request.GetPodIp()
+	rankID := request.RankId
+	if rankID != nil && podIP == "" {
+		return nil, status.Error(codes.InvalidArgument, "pod_ip is required when rank_id is specified")
+	}
+	if s.kvcache == nil {
+		rpcStatus = "unavailable"
+		return &pb.ListCacheBlocksResponse{
+			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
+			Reason: "kv cache service is not available",
+		}, nil
+	}
+
+	var rankPtr *int
+	if rankID != nil {
+		r := int(*rankID)
+		rankPtr = &r
+	}
+	result, err := s.kvcache.ListBlocks(kvcache.BlockQuery{
+		ModelName: model,
+		Role:      toKVScheduleRole(role),
+		PodIP:     podIP,
+		RankID:    rankPtr,
+	})
+	if err != nil {
+		rpcStatus = "miss"
+		if !errors.Is(err, kvcache.ErrModelNotFound) {
+			rpcStatus = "unavailable"
+		}
+		slog.Info("ListCacheBlocks response",
+			"model_service", model, "role", role.String(),
+			"pod_ip", podIP, "rank_id_set", rankID != nil,
+			"status", rpcStatus, "elapsed", time.Since(start), "error", err)
+		if errors.Is(err, kvcache.ErrModelNotFound) {
+			return &pb.ListCacheBlocksResponse{
+				Status: pb.QueryStatus_QUERY_STATUS_MISS,
+				Reason: err.Error(),
+			}, nil
+		}
+		return &pb.ListCacheBlocksResponse{
+			Status: pb.QueryStatus_QUERY_STATUS_UNAVAILABLE,
+			Reason: err.Error(),
+		}, nil
+	}
+
+	response := toListCacheBlocksResponse(result)
+	rpcStatus = "ok"
+	if response.GetStatus() == pb.QueryStatus_QUERY_STATUS_MISS {
+		rpcStatus = "miss"
+	}
+	slog.Info("ListCacheBlocks response",
+		"model_service", model, "role", role.String(),
+		"pod_ip", podIP, "rank_id_set", rankID != nil,
+		"status", response.GetStatus().String(),
+		"workers", len(response.GetWorkers()),
+		"returned_blocks", response.GetReturnedBlocks(),
+		"elapsed", time.Since(start))
+	return response, nil
+}
+
+func toListCacheBlocksResponse(result kvcache.BlockQueryResult) *pb.ListCacheBlocksResponse {
+	workers := make([]*pb.WorkerCacheBlocks, 0, len(result.Workers))
+	for _, w := range result.Workers {
+		blocks := make([]*pb.CacheBlockDetail, 0, len(w.Blocks))
+		for _, b := range w.Blocks {
+			blocks = append(blocks, &pb.CacheBlockDetail{
+				BlockHash:   int64(b.Hash),
+				ParentHash:  toInt64Ptr(b.ParentHash),
+				Media:       b.Media,
+				UpdatedAtMs: b.UpdatedAt.UnixMilli(),
+			})
+		}
+		workers = append(workers, &pb.WorkerCacheBlocks{
+			PodIp:       w.Worker.PodIP,
+			RankId:      int32(w.Worker.RankID),
+			TotalBlocks: int64(w.TotalBlocks),
+			Blocks:      blocks,
+		})
+	}
+	response := &pb.ListCacheBlocksResponse{
+		Status:         pb.QueryStatus_QUERY_STATUS_OK,
+		Workers:        workers,
+		ReturnedBlocks: int64(result.ReturnedBlocks),
+	}
+	if result.ReturnedBlocks == 0 {
+		response.Status = pb.QueryStatus_QUERY_STATUS_MISS
+	}
+	return response
+}
+
+func toInt64Ptr(hash *kvcache.PrefixHash) *int64 {
+	if hash == nil {
+		return nil
+	}
+	v := int64(*hash)
+	return &v
 }
 
 // filterCacheCandidates 在 RPC 层对候选 Worker 做基本校验与去重，结果顺序
