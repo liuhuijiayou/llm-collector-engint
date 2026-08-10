@@ -38,27 +38,13 @@ const (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: lucario <server|cleanup>")
-		os.Exit(1)
-	}
-	var err error
-	switch os.Args[1] {
-	case "server":
-		err = runServer()
-	case "cleanup":
-		err = runCleanup(os.Args[2:])
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
-		os.Exit(1)
-	}
-	if err != nil {
+	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func runServer() error {
+func run() error {
 	logger, logFile, logLevel, err := newLogger()
 	if err != nil {
 		return fmt.Errorf("create logger: %w", err)
