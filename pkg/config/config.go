@@ -60,6 +60,11 @@ type Runtime struct {
 	KVLRUMaxHashes   int   `json:"kv_lru_max_hashes"`
 	KVLRUEvictMargin int   `json:"kv_lru_evict_margin"`
 
+	// Perf 指标上报的 namespace。未配置（nil）走生产 namespace
+	// public.cloud.lucario；显式置 true 切到 public.cloud.lucario.test，
+	// 用于把压测/灰度产生的脏数据隔离到独立的 grafana 数据源。
+	PerfNamespaceTest *bool `json:"perf_namespace_test"`
+
 	LogLevel string `json:"log_level"`
 
 	HTTPPort int `json:"-"`
@@ -265,6 +270,12 @@ func (c Runtime) KVLRUMargin() int {
 // KVLRUEvictTarget 返回淘汰停止线 x-a：LRU 淘汰会清理到全局块数不高于该值。
 func (c Runtime) KVLRUEvictTarget() int {
 	return c.KVLRUMax() - c.KVLRUMargin()
+}
+
+// PerfUseTestNamespace 表示 perf 指标是否上报到测试 namespace
+// (public.cloud.lucario.test)。未配置时默认走生产 namespace。
+func (c Runtime) PerfUseTestNamespace() bool {
+	return c.PerfNamespaceTest != nil && *c.PerfNamespaceTest
 }
 
 func (c Runtime) Lease() time.Duration { return time.Duration(c.LeaderLeaseSeconds) * time.Second }
