@@ -14,6 +14,7 @@ import (
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/discovery"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	lucarioredis "git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 	goredis "github.com/go-redis/redis/v7"
 	"github.com/vmihailenco/msgpack/v5"
@@ -27,6 +28,14 @@ type Snapshot struct {
 	Instance   discovery.Instance
 	ObservedMs int64
 	Metrics    map[string]events.MetricFamily
+}
+
+// CurrentStats summarizes the freshness of one Current query.
+type CurrentStats struct {
+	Fresh    int
+	Stale    int
+	Missing  int
+	MaxAgeMs int64
 }
 
 type Observation struct {
@@ -84,6 +93,14 @@ func (svc *Service) Retention() time.Duration { return svc.retention }
 
 // Handle updates the current snapshot and persists leader history.
 func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader bool) events.Result {
+	model := ""
+	observedDelayMs := int64(-1)
+	defer func() {
+		if observedDelayMs >= 0 {
+			perf.Record(perf.MetricEngineMetricsObserveDelayMS, int(observedDelayMs),
+				perf.Tag{Key: perf.TagModel, Value: model})
+		}
+	}()
 	observedAt, err := time.Parse(time.RFC3339Nano, msg.ObservedAt)
 	if err != nil {
 		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("invalid observed_at: %w", err)}
@@ -97,18 +114,29 @@ func (svc *Service) Handle(msg events.KafkaEngineMetricsEventMessage, isLeader b
 	if !ok {
 		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("engine metrics Pod is not discovered: cluster=%s pod_uid=%s", msg.ClusterName, msg.PodUID)}
 	}
+	model = instance.ModelName
+	observedDelayMs = now.Sub(observedAt).Milliseconds()
 
 	observedMs := observedAt.UnixMilli()
 	snapshot := Snapshot{Instance: instance, ObservedMs: observedMs, Metrics: addLucarioMetrics(instance.Name, msg.Metrics)}
 	key := discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}
 
+	observedIntervalMs := int64(-1)
 	svc.mu.Lock()
-	if existing, exists := svc.current[key]; exists && observedMs < existing.ObservedMs {
+	existing, exists := svc.current[key]
+	if exists && observedMs < existing.ObservedMs {
 		svc.mu.Unlock()
 		return events.Result{Disposition: events.Drop, Err: fmt.Errorf("engine metrics observation is older than current snapshot: observed_ms=%d current_ms=%d", observedMs, existing.ObservedMs)}
 	}
+	if exists && existing.Instance.ModelName == instance.ModelName {
+		observedIntervalMs = observedMs - existing.ObservedMs
+	}
 	svc.current[key] = snapshot
 	svc.mu.Unlock()
+	if observedIntervalMs >= 0 {
+		perf.Record(perf.MetricEngineMetricsObserveIntervalMS, int(observedIntervalMs),
+			perf.Tag{Key: perf.TagModel, Value: model})
+	}
 
 	if !isLeader || observedMs < now.Add(-svc.retention).UnixMilli() {
 		return events.Result{Disposition: events.Ack}
@@ -204,17 +232,29 @@ func (svc *Service) removeCurrent(key discovery.InstanceKey) {
 	svc.mu.Unlock()
 }
 
-func (svc *Service) Current(model string, maxAge time.Duration) []Snapshot {
-	cutoff := svc.now().Add(-maxAge).UnixMilli()
+func (svc *Service) Current(model string, maxAge time.Duration) ([]Snapshot, CurrentStats) {
+	now := svc.now()
+	nowMs := now.UnixMilli()
+	cutoff := now.Add(-maxAge).UnixMilli()
 	instances := svc.discovery.ListInstances(model, "")
 
 	svc.mu.RLock()
 	defer svc.mu.RUnlock()
 	result := make([]Snapshot, 0, len(instances))
+	var stats CurrentStats
 	for _, instance := range instances {
 		snapshot, ok := svc.current[discovery.InstanceKey{ClusterName: instance.ClusterName, PodUID: instance.PodUID}]
-		if !ok || snapshot.Instance.ModelName != instance.ModelName || snapshot.ObservedMs < cutoff {
+		switch {
+		case !ok || snapshot.Instance.ModelName != instance.ModelName:
+			stats.Missing++
 			snapshot = Snapshot{}
+		case snapshot.ObservedMs < cutoff:
+			stats.Stale++
+			stats.MaxAgeMs = max(stats.MaxAgeMs, max(int64(0), nowMs-snapshot.ObservedMs))
+			snapshot = Snapshot{}
+		default:
+			stats.Fresh++
+			stats.MaxAgeMs = max(stats.MaxAgeMs, max(int64(0), nowMs-snapshot.ObservedMs))
 		}
 		snapshot.Instance = instance
 		result = append(result, snapshot)
@@ -225,10 +265,22 @@ func (svc *Service) Current(model string, maxAge time.Duration) []Snapshot {
 		}
 		return result[i].Instance.PodUID < result[j].Instance.PodUID
 	})
-	return result
+	return result, stats
 }
 
-func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor string) (HistoryPage, error) {
+func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor string) (page HistoryPage, err error) {
+	start := time.Now()
+	defer perf.RecordCostUS(perf.MetricRedisCostUS, start, func(panicked bool) []perf.Tag {
+		status := "ok"
+		if err != nil || panicked {
+			status = "error"
+		}
+		return []perf.Tag{
+			perf.Tag{Key: perf.TagOp, Value: perf.RedisOpEngineMetricsHistory},
+			perf.Tag{Key: perf.TagStatus, Value: status},
+			perf.Tag{Key: perf.TagModel, Value: model},
+		}
+	})
 	min := strconv.FormatInt(fromMs, 10)
 	if cursor != "" {
 		cursorMs, err := strconv.ParseInt(cursor, 10, 64)
@@ -251,7 +303,7 @@ func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor stri
 		}
 	}
 
-	page := HistoryPage{Model: model, FromMs: fromMs, ToMs: toMs}
+	page = HistoryPage{Model: model, FromMs: fromMs, ToMs: toMs}
 	if len(items) == 0 {
 		return page, nil
 	}
@@ -317,7 +369,20 @@ func (svc *Service) History(model string, fromMs, toMs, limit int64, cursor stri
 	return page, nil
 }
 
-func (svc *Service) store(snapshot Snapshot, now time.Time) error {
+func (svc *Service) store(snapshot Snapshot, now time.Time) (err error) {
+	start := time.Now()
+	model := snapshot.Instance.ModelName
+	defer perf.RecordCostUS(perf.MetricRedisCostUS, start, func(panicked bool) []perf.Tag {
+		status := "ok"
+		if err != nil || panicked {
+			status = "error"
+		}
+		return []perf.Tag{
+			perf.Tag{Key: perf.TagOp, Value: perf.RedisOpEngineMetricsStore},
+			perf.Tag{Key: perf.TagStatus, Value: status},
+			perf.Tag{Key: perf.TagModel, Value: model},
+		}
+	})
 	payload, err := msgpack.Marshal(storedObservation{Metrics: snapshot.Metrics})
 	if err != nil {
 		return fmt.Errorf("encode metrics data: %w", err)
@@ -327,7 +392,6 @@ func (svc *Service) store(snapshot Snapshot, now time.Time) error {
 	if dataTTL <= 0 {
 		return fmt.Errorf("metrics data TTL must be positive: %v", dataTTL)
 	}
-	model := snapshot.Instance.ModelName
 	indexKey := modelIndexKey(model)
 	member := fmt.Sprintf("%s/%s/%d", snapshot.Instance.ClusterName, snapshot.Instance.PodUID, observedMs)
 	_, err = svc.commands.Pipelined(func(pipe goredis.Pipeliner) error {

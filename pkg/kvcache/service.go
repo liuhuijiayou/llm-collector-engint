@@ -91,7 +91,7 @@ type handleContext struct {
 //
 // isLeader 表示本 Pod 当前是否持有 leader lease。正常情况下只有 leader 会调用
 // Handle；参数仍在每次处理时检查，以覆盖消息执行过程中失租的竞态窗口。
-func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events.Result {
+func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) (result events.Result) {
 	ctx, err := svc.decodeHandleContext(msg, isLeader)
 	if err != nil {
 		return handleDecodeError(msg, err)
@@ -99,13 +99,12 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) events
 	if !ctx.isLeader {
 		return events.Result{Disposition: events.Retry, Err: ErrLeaderLeaseLost}
 	}
-	perf.Record(perf.MetricKVEventCount, len(ctx.batch.Events),
+	perf.Record(perf.MetricKafkaKVBatchSize, len(ctx.batch.Events),
 		perf.Tag{Key: perf.TagModel, Value: ctx.modelName}, roleTag(ctx.modelKey.Role))
 
 	// 采样 defer 先于锁 defer 注册，故在 LIFO 顺序中最后执行：此时 model 与
 	// worker 锁均已释放，sampleKVMsg 可以安全地读任意 worker 的状态。
 	var evaluation cursor.Evaluation
-	var result events.Result
 	defer func() {
 		svc.sampleKVMsg(ctx, evaluation, result)
 	}()

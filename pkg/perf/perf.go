@@ -2,6 +2,8 @@
 package perf
 
 import (
+	"time"
+
 	"git.corp.kuaishou.com/infra/infra-framework-go.git/perflog"
 )
 
@@ -43,4 +45,13 @@ func Record(metric string, value int, tags ...Tag) {
 		return tags[i].Key + "=" + tags[i].Value
 	}
 	perflog.Log6(bizDef, namespace, metric, tag(0), tag(1), tag(2), tag(3), tag(4), tag(5), uint64(value))
+}
+
+// RecordCostUS records elapsed time and preserves an in-flight panic.
+func RecordCostUS(metric string, start time.Time, tags func(bool) []Tag) {
+	recovered := recover()
+	Record(metric, int(time.Since(start).Microseconds()), tags(recovered != nil)...)
+	if recovered != nil {
+		panic(recovered)
+	}
 }

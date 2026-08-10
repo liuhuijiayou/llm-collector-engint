@@ -116,28 +116,27 @@ func (c *Consumer) Close(ctx context.Context) error {
 	return errors.Join(closeErr, startErr, actorErr)
 }
 
-// Dispatch 处理一条 Kafka record。它保留给单测与诊断使用；正式 Kafka 回调
-// 只有在 dispatch 返回 shouldMark=true 时才正常返回并进入框架自动提交。
-func (c *Consumer) Dispatch(value []byte) error {
-	_, err := c.dispatch(value)
-	return err
-}
-
-// dispatch 返回 shouldMark=true 仅表示这条消息可以推进 Kafka offset：业务 Ack
-// 和明确的不可重试 Drop 可以推进；Retry 在成功前永远不能推进。
-func (c *Consumer) dispatch(value []byte) (shouldMark bool, err error) {
-	p := c.prepare(value)
-	if p.dropErr != nil {
-		return true, p.dropErr
-	}
-	return c.dispatchPrepared(p)
-}
-
 // dispatchAsync is the production Kafka callback path. KV records become
 // committable once a bounded InstanceName actor mailbox accepts ownership;
 // Metrics retain their existing synchronous processing contract.
 func (c *Consumer) dispatchAsync(value []byte) (shouldMark bool, err error) {
+	start := time.Now()
+	eventType := ""
+	defer perf.RecordCostUS(perf.MetricKafkaConsumeCostUS, start, func(bool) []perf.Tag {
+		status := events.Retry.String()
+		if shouldMark {
+			status = events.Ack.String()
+			if err != nil {
+				status = events.Drop.String()
+			}
+		}
+		return []perf.Tag{
+			{Key: perf.TagEventType, Value: eventType},
+			{Key: perf.TagStatus, Value: status},
+		}
+	})
 	p := c.prepare(value)
+	eventType = p.typeName
 	if p.dropErr != nil {
 		return true, p.dropErr
 	}
@@ -243,18 +242,17 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	if err != nil {
 		return preparedEvent{dropErr: err}
 	}
-	perf.Record(perf.MetricKafkaMsgCount, 1, perf.Tag{Key: perf.TagEventType, Value: envelope.Type})
 	switch envelope.Type {
 	case events.TypeKV:
 		var msg events.KafkaKVEventMessage
 		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
-			return preparedEvent{dropErr: fmt.Errorf("decode kv event: %w", err)}
+			return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("decode kv event: %w", err)}
 		}
 		if err := events.NormalizeTypedKVIdentity(&msg); err != nil {
-			return preparedEvent{dropErr: err}
+			return preparedEvent{typeName: envelope.Type, dropErr: err}
 		}
 		if err := msg.Validate(); err != nil {
-			return preparedEvent{dropErr: err}
+			return preparedEvent{typeName: envelope.Type, dropErr: err}
 		}
 		// 测试/诊断日志：默认 Debug 级别，避免污染生产日志。开启方式见
 		// pkg/consumer/main_test.go 的 TestMain（LUCARIO_DEBUG_LOGS=1）。
@@ -270,10 +268,10 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	case events.TypeEngineMetrics:
 		var msg events.KafkaEngineMetricsEventMessage
 		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
-			return preparedEvent{dropErr: fmt.Errorf("decode engine metrics event: %w", err)}
+			return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("decode engine metrics event: %w", err)}
 		}
 		if err := msg.Validate(); err != nil {
-			return preparedEvent{dropErr: err}
+			return preparedEvent{typeName: envelope.Type, dropErr: err}
 		}
 		slog.Debug("prepared engine metrics message",
 			"cluster_name", msg.ClusterName,
@@ -282,7 +280,7 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 			"metric_families", len(msg.Metrics))
 		return preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
 	default:
-		return preparedEvent{dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}
+		return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}
 	}
 }
 

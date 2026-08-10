@@ -6,14 +6,30 @@ const (
 	TagRole      = "role"
 	TagEventType = "event_type"
 	TagRPC       = "rpc"
+	TagEndpoint  = "endpoint"
 	TagStatus    = "status"
+	TagOp        = "op"
+	TagCaller    = "caller"
+)
+
+// RedisOp 是 TagOp 的枚举值，每个值对应一次完整的 Redis 逻辑操作（非单条命令）。
+const (
+	RedisOpEngineMetricsStore   = "engine_metrics_store"   // enginemetrics.store()：Pipeline(SET+ZADD+ZREMRANGEBYSCORE+EXPIRE)
+	RedisOpEngineMetricsHistory = "engine_metrics_history" // enginemetrics.History()：ZRangeByScore + MGet + ZCount
+	RedisOpKVFlush              = "kv_flush"               // kvsink.flushOnce()：KV cache 快照 Pipeline 写入
 )
 
 const (
-	// MetricKafkaMsgCount 每条完成传输信封解码的 Kafka record +1。tags: event_type。
-	MetricKafkaMsgCount = "kafka.msg.count"
-	// MetricKVEventCount 单 batch 内 KV Event 数。tags: model, role。
-	MetricKVEventCount = "kv.event.count"
+	// Kafka record 消费耗时（微秒）。tags: event_type, status(ack/drop/retry)。
+	MetricKafkaConsumeCostUS = "kafka.consume.cost_us"
+	// MetricKafkaKVBatchSize 单条 KV Kafka 消息内的领域事件数（batch size 分布）。tags: model, role。
+	MetricKafkaKVBatchSize = "kafka.kv.batch_size"
+	// gRPC 查询耗时（微秒）。tags: rpc, status, model。
+	MetricRPCCostUS = "rpc.cost_us"
+	// HTTP 请求耗时（微秒）。tags: endpoint, status, model。
+	MetricHTTPCostUS = "http.cost_us"
+	// Redis 逻辑操作耗时（微秒）。tags: op(RedisOp*), status, model。
+	MetricRedisCostUS = "redis.cost_us"
 
 	// 内存规模：由 StartStatsLogger 的周期 tick 采样，不在事件热路径上计算。
 	MetricCacheModelWorkers    = "cache.model.workers"     // tags: model, role
@@ -39,7 +55,12 @@ const (
 	MetricCacheLRUEvictedHashes  = "cache.lru.evicted_hashes"  // 无 tag
 	MetricCacheLRUCheckCostUS    = "cache.lru.check_cost_us"   // 无 tag
 
-	// gRPC 查询耗时（微秒）与请求数。tags: rpc, status, model。
-	MetricRPCCostUS = "rpc.cost_us"
-	MetricRPCCount  = "rpc.count"
+	// Engine Metrics 事件的传输延迟与相邻观测间隔（毫秒）。tags: model。
+	MetricEngineMetricsObserveDelayMS    = "engine_metrics.observe.delay_ms"
+	MetricEngineMetricsObserveIntervalMS = "engine_metrics.observe.interval_ms"
+
+	// Engine Metrics 当前查询中 fresh/stale 快照的最大年龄。tags: model, caller。
+	MetricEngineMetricsQueryMaxAgeMS = "engine_metrics.query.max_age_ms"
+	// Engine Metrics 当前查询的新鲜度计数。tags: model, state, caller。
+	MetricEngineMetricsQueryFreshness = "engine_metrics.query.freshness"
 )

@@ -13,6 +13,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/web"
 	"github.com/gin-gonic/gin"
 )
@@ -49,7 +50,19 @@ func (s *Server) Handler() stdhttp.Handler {
 }
 
 func (s *Server) engineMetricsHistory(c *gin.Context) {
-	model := c.Param("model")
+	start := time.Now()
+	httpStatus, model := "bad_request", ""
+	defer perf.RecordCostUS(perf.MetricHTTPCostUS, start, func(panicked bool) []perf.Tag {
+		if panicked {
+			httpStatus = "internal_error"
+		}
+		return []perf.Tag{
+			perf.Tag{Key: perf.TagEndpoint, Value: "GetEngineMetricsHistory"},
+			perf.Tag{Key: perf.TagStatus, Value: httpStatus},
+			perf.Tag{Key: perf.TagModel, Value: model},
+		}
+	})
+	model = c.Param("model")
 	fromMs, fromErr := strconv.ParseInt(c.Query("from_ms"), 10, 64)
 	toMs, toErr := strconv.ParseInt(c.Query("to_ms"), 10, 64)
 	if model == "" || fromErr != nil || toErr != nil || fromMs < 0 || fromMs >= toMs {
@@ -84,9 +97,11 @@ func (s *Server) engineMetricsHistory(c *gin.Context) {
 	page, err := s.metrics.History(model, fromMs, toMs, limit, cursor)
 	if err != nil {
 		slog.Error("query engine metrics history", "model", model, "from_ms", fromMs, "to_ms", toMs, "limit", limit, "cursor", cursor, "error", err)
+		httpStatus = "internal_error"
 		c.JSON(stdhttp.StatusInternalServerError, gin.H{"error": "query engine metrics history"})
 		return
 	}
+	httpStatus = "ok"
 	c.JSON(stdhttp.StatusOK, jsonHistoryPage(page))
 }
 

@@ -15,6 +15,7 @@ import (
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/enginemetrics"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
+	"git.corp.kuaishou.com/infra/infra-framework-go.git/kess"
 	grpcgo "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -40,7 +41,7 @@ func (s *Server) Register(server *grpcgo.Server) {
 
 func (s *Server) SetActive(active bool) { s.active.Store(active) }
 
-func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurrentEngineMetricsRequest) (*pb.GetCurrentEngineMetricsResponse, error) {
+func (s *Server) GetCurrentEngineMetrics(ctx context.Context, request *pb.GetCurrentEngineMetricsRequest) (*pb.GetCurrentEngineMetricsResponse, error) {
 	start := time.Now()
 	rpcStatus, model := "invalid_argument", ""
 	defer func() { recordRPC("GetCurrentEngineMetrics", rpcStatus, model, start) }()
@@ -56,7 +57,7 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 		return nil, err
 	}
 
-	snapshots := s.metrics.Current(model, maxAge)
+	snapshots, stats := s.metrics.Current(model, maxAge)
 	response := &pb.GetCurrentEngineMetricsResponse{Instances: make([]*pb.EngineMetricsInstance, 0, len(snapshots))}
 	for _, snapshot := range snapshots {
 		item := &pb.EngineMetricsInstance{
@@ -64,6 +65,23 @@ func (s *Server) GetCurrentEngineMetrics(_ context.Context, request *pb.GetCurre
 			Load1:   load1(snapshot.Metrics),
 		}
 		response.Instances = append(response.Instances, item)
+	}
+	caller := kess.GetCallerServiceName(ctx)
+	modelTag := perf.Tag{Key: perf.TagModel, Value: model}
+	callerTag := perf.Tag{Key: perf.TagCaller, Value: caller}
+	if stats.Fresh+stats.Stale > 0 {
+		perf.Record(perf.MetricEngineMetricsQueryMaxAgeMS, int(stats.MaxAgeMs), modelTag, callerTag)
+	}
+	for _, state := range []struct {
+		name  string
+		count int
+	}{
+		{name: "fresh", count: stats.Fresh},
+		{name: "stale", count: stats.Stale},
+		{name: "missing", count: stats.Missing},
+	} {
+		perf.Record(perf.MetricEngineMetricsQueryFreshness, state.count,
+			modelTag, perf.Tag{Key: perf.TagStatus, Value: state.name}, callerTag)
 	}
 	rpcStatus = "ok"
 	return response, nil
@@ -339,7 +357,7 @@ func toQueryCacheMatchesResponse(result kvcache.CacheMatchResult, blockHashes []
 	return response
 }
 
-// recordRPC 上报一次 RPC 的耗时与请求计数。
+// recordRPC 上报一次 RPC 的耗时。
 func recordRPC(rpc, rpcStatus, model string, start time.Time) {
 	tags := []perf.Tag{
 		{Key: perf.TagRPC, Value: rpc},
@@ -347,7 +365,6 @@ func recordRPC(rpc, rpcStatus, model string, start time.Time) {
 		{Key: perf.TagModel, Value: model},
 	}
 	perf.Record(perf.MetricRPCCostUS, int(time.Since(start).Microseconds()), tags...)
-	perf.Record(perf.MetricRPCCount, 1, tags...)
 }
 
 func load1(metrics map[string]events.MetricFamily) *float64 {

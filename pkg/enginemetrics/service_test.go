@@ -90,18 +90,18 @@ func TestCurrentKeepsNewestObservation(t *testing.T) {
 		t.Fatalf("Handle() = %+v", result)
 	}
 
-	current := svc.Current("model-a", 15*time.Second)
+	current, _ := svc.Current("model-a", 15*time.Second)
 	if len(current) != 1 || current[0].ObservedMs != now.Add(-time.Second).UnixMilli() || !math.IsInf(current[0].Metrics["sglang:load0"].Samples[0].Value, 1) {
 		t.Fatalf("Current() = %+v", current)
 	}
-	if got := svc.Current("model-a", 500*time.Millisecond); len(got) != 1 || got[0].Metrics != nil {
+	if got, _ := svc.Current("model-a", 500*time.Millisecond); len(got) != 1 || got[0].Metrics != nil {
 		t.Fatalf("stale Current() = %+v", got)
 	}
 
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Format(time.RFC3339Nano), Metrics: map[string]events.MetricFamily{},
 	})
-	current = svc.Current("model-a", 500*time.Millisecond)
+	current, _ = svc.Current("model-a", 500*time.Millisecond)
 	if len(current) != 1 || current[0].ObservedMs != now.UnixMilli() || current[0].Metrics == nil || len(current[0].Metrics) != 0 {
 		t.Fatalf("empty Current() = %+v", current)
 	}
@@ -119,7 +119,7 @@ func TestFutureObservationUsesLucarioTime(t *testing.T) {
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(time.Hour).Format(time.RFC3339Nano),
 	})
-	current := svc.Current("model-a", time.Second)
+	current, _ := svc.Current("model-a", time.Second)
 	if len(current) != 1 || current[0].ObservedMs != now.UnixMilli() {
 		t.Fatalf("Current() = %+v", current)
 	}
@@ -137,8 +137,73 @@ func TestCurrentDoesNotUseRedisRetention(t *testing.T) {
 	handleEvent(t, svc, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano),
 	})
-	if current := svc.Current("model-a", time.Minute); len(current) != 1 {
+	if current, _ := svc.Current("model-a", time.Minute); len(current) != 1 {
 		t.Fatalf("Current() = %+v", current)
+	}
+}
+
+type listDiscovery []discovery.Instance
+
+func (d listDiscovery) GetInstance(clusterName, podUID string) (discovery.Instance, bool) {
+	for _, instance := range d {
+		if instance.ClusterName == clusterName && instance.PodUID == podUID {
+			return instance, true
+		}
+	}
+	return discovery.Instance{}, false
+}
+
+func (d listDiscovery) ListInstances(model, _ string) []discovery.Instance {
+	var result []discovery.Instance
+	for _, instance := range d {
+		if instance.ModelName == model {
+			result = append(result, instance)
+		}
+	}
+	return result
+}
+
+func TestCurrentStats(t *testing.T) {
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	instances := listDiscovery{
+		{ClusterName: "cluster-a", PodUID: "fresh", ModelName: "model-a"},
+		{ClusterName: "cluster-a", PodUID: "stale", ModelName: "model-a"},
+		{ClusterName: "cluster-a", PodUID: "missing", ModelName: "model-a"},
+		{ClusterName: "cluster-a", PodUID: "reassigned", ModelName: "model-a"},
+	}
+	svc := &Service{
+		discovery: instances,
+		current: map[discovery.InstanceKey]Snapshot{
+			{ClusterName: "cluster-a", PodUID: "fresh"}: {
+				Instance: instances[0], ObservedMs: now.Add(-10 * time.Second).UnixMilli(),
+				Metrics: map[string]events.MetricFamily{"fresh": {}},
+			},
+			{ClusterName: "cluster-a", PodUID: "stale"}: {
+				Instance: instances[1], ObservedMs: now.Add(-20 * time.Second).UnixMilli(),
+				Metrics: map[string]events.MetricFamily{"stale": {}},
+			},
+			{ClusterName: "cluster-a", PodUID: "reassigned"}: {
+				Instance:   discovery.Instance{ClusterName: "cluster-a", PodUID: "reassigned", ModelName: "model-old"},
+				ObservedMs: now.Add(-30 * time.Second).UnixMilli(),
+			},
+		},
+		now: func() time.Time { return now },
+	}
+
+	current, stats := svc.Current("model-a", 10*time.Second)
+	if stats != (CurrentStats{Fresh: 1, Stale: 1, Missing: 2, MaxAgeMs: 20_000}) {
+		t.Fatalf("CurrentStats = %+v", stats)
+	}
+	if len(current) != 4 {
+		t.Fatalf("Current() = %+v", current)
+	}
+	if _, exists := current[0].Metrics["fresh"]; !exists {
+		t.Fatalf("Current() = %+v", current)
+	}
+	for _, snapshot := range current[1:] {
+		if snapshot.Metrics != nil || snapshot.ObservedMs != 0 {
+			t.Fatalf("non-fresh snapshot retained data: %+v", snapshot)
+		}
 	}
 }
 

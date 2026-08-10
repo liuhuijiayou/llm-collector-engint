@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/perf"
 	"github.com/go-redis/redis/v7"
 )
 
@@ -218,7 +219,19 @@ func (s *Sink) flushWithRetry(delta kvcache.StagedDelta) error {
 	return fmt.Errorf("kvsink: flush failed after %d attempts: %w", s.cfg.MaxRetry+1, lastErr)
 }
 
-func (s *Sink) flushOnce(delta kvcache.StagedDelta) error {
+func (s *Sink) flushOnce(delta kvcache.StagedDelta) (err error) {
+	start := time.Now()
+	defer perf.RecordCostUS(perf.MetricRedisCostUS, start, func(panicked bool) []perf.Tag {
+		status := "ok"
+		if err != nil || panicked {
+			status = "error"
+		}
+		return []perf.Tag{
+			perf.Tag{Key: perf.TagOp, Value: perf.RedisOpKVFlush},
+			perf.Tag{Key: perf.TagStatus, Value: status},
+			perf.Tag{Key: perf.TagModel, Value: delta.ModelName},
+		}
+	})
 	// 业务数据先落盘。Pipeline 只用于减少往返，不提供跨 key/跨分片原子性；
 	// 因而这里的 HSET/SADD/SREM/DEL 都必须允许整批重复执行。
 	pipeline := s.commands.Pipeline()
