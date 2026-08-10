@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	LucarioService_GetCurrentEngineMetrics_FullMethodName = "/lucario.LucarioService/GetCurrentEngineMetrics"
 	LucarioService_QueryCacheMatches_FullMethodName       = "/lucario.LucarioService/QueryCacheMatches"
+	LucarioService_ListCacheBlocks_FullMethodName         = "/lucario.LucarioService/ListCacheBlocks"
 )
 
 // LucarioServiceClient is the client API for LucarioService service.
@@ -30,6 +31,8 @@ type LucarioServiceClient interface {
 	GetCurrentEngineMetrics(ctx context.Context, in *GetCurrentEngineMetricsRequest, opts ...grpc.CallOption) (*GetCurrentEngineMetricsResponse, error)
 	// 查询候选 Worker 的 KV Cache 精准命中情况。
 	QueryCacheMatches(ctx context.Context, in *QueryCacheMatchesRequest, opts ...grpc.CallOption) (*QueryCacheMatchesResponse, error)
+	// 枚举指定 Model/Role/Pod/Rank 下持有的全部 KV Cache Block Hash 及明细。
+	ListCacheBlocks(ctx context.Context, in *ListCacheBlocksRequest, opts ...grpc.CallOption) (*ListCacheBlocksResponse, error)
 }
 
 type lucarioServiceClient struct {
@@ -60,6 +63,16 @@ func (c *lucarioServiceClient) QueryCacheMatches(ctx context.Context, in *QueryC
 	return out, nil
 }
 
+func (c *lucarioServiceClient) ListCacheBlocks(ctx context.Context, in *ListCacheBlocksRequest, opts ...grpc.CallOption) (*ListCacheBlocksResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListCacheBlocksResponse)
+	err := c.cc.Invoke(ctx, LucarioService_ListCacheBlocks_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LucarioServiceServer is the server API for LucarioService service.
 // All implementations must embed UnimplementedLucarioServiceServer
 // for forward compatibility.
@@ -67,6 +80,8 @@ type LucarioServiceServer interface {
 	GetCurrentEngineMetrics(context.Context, *GetCurrentEngineMetricsRequest) (*GetCurrentEngineMetricsResponse, error)
 	// 查询候选 Worker 的 KV Cache 精准命中情况。
 	QueryCacheMatches(context.Context, *QueryCacheMatchesRequest) (*QueryCacheMatchesResponse, error)
+	// 枚举指定 Model/Role/Pod/Rank 下持有的全部 KV Cache Block Hash 及明细。
+	ListCacheBlocks(context.Context, *ListCacheBlocksRequest) (*ListCacheBlocksResponse, error)
 	mustEmbedUnimplementedLucarioServiceServer()
 }
 
@@ -82,6 +97,9 @@ func (UnimplementedLucarioServiceServer) GetCurrentEngineMetrics(context.Context
 }
 func (UnimplementedLucarioServiceServer) QueryCacheMatches(context.Context, *QueryCacheMatchesRequest) (*QueryCacheMatchesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method QueryCacheMatches not implemented")
+}
+func (UnimplementedLucarioServiceServer) ListCacheBlocks(context.Context, *ListCacheBlocksRequest) (*ListCacheBlocksResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListCacheBlocks not implemented")
 }
 func (UnimplementedLucarioServiceServer) mustEmbedUnimplementedLucarioServiceServer() {}
 func (UnimplementedLucarioServiceServer) testEmbeddedByValue()                        {}
@@ -140,6 +158,24 @@ func _LucarioService_QueryCacheMatches_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _LucarioService_ListCacheBlocks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListCacheBlocksRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(LucarioServiceServer).ListCacheBlocks(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: LucarioService_ListCacheBlocks_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(LucarioServiceServer).ListCacheBlocks(ctx, req.(*ListCacheBlocksRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // LucarioService_ServiceDesc is the grpc.ServiceDesc for LucarioService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -154,6 +190,10 @@ var LucarioService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "QueryCacheMatches",
 			Handler:    _LucarioService_QueryCacheMatches_Handler,
+		},
+		{
+			MethodName: "ListCacheBlocks",
+			Handler:    _LucarioService_ListCacheBlocks_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

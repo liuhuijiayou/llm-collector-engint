@@ -361,6 +361,11 @@ func (svc *Service) MatchPrefix(modelName string, hashes []PrefixHash) PrefixMat
 	return svc.cache.MatchPrefix(modelName, hashes)
 }
 
+// ListBlocks 枚举指定范围内 Worker 持有的全部 Block 明细，直接委托给 Cache。
+func (svc *Service) ListBlocks(query BlockQuery) (BlockQueryResult, error) {
+	return svc.cache.ListBlocks(query)
+}
+
 // queryConcurrency 是 MatchPrefixByRole 并行执行二分查找的协程数。
 // 5 个协程足够覆盖常见模型规模，避免为小模型也拉起过多 goroutine。
 const queryConcurrency = 5

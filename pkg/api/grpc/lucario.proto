@@ -11,6 +11,10 @@ service LucarioService {
   // 查询候选 Worker 的 KV Cache 精准命中情况。
   rpc QueryCacheMatches(QueryCacheMatchesRequest)
       returns (QueryCacheMatchesResponse);
+
+  // 枚举指定 Model/Role/Pod/Rank 下持有的全部 KV Cache Block Hash 及明细。
+  rpc ListCacheBlocks(ListCacheBlocksRequest)
+      returns (ListCacheBlocksResponse);
 }
 
 message GetCurrentEngineMetricsRequest {
@@ -119,4 +123,68 @@ enum QueryStatus {
 
   // Lucario 当前不可用。
   QUERY_STATUS_UNAVAILABLE = 4;
+}
+
+// 枚举指定范围内 Worker 持有的全部 KV Cache Block。
+message ListCacheBlocksRequest {
+  // 请求唯一标识，仅用于日志追踪。
+  string request_id = 1;
+
+  // 【必填】模型服务名称。
+  string model_service = 2;
+
+  // 【必填】Worker 角色，不允许 SCHEDULE_ROLE_UNSPECIFIED。
+  ScheduleRole role = 3;
+
+  // 【可选】Worker 所在 Pod 的 IP。未指定则返回 (model, role) 下所有 Worker。
+  optional string pod_ip = 4;
+
+  // 【可选】Worker 的 attention data-parallel rank 标识。
+  // 未指定则返回 (model, role, pod_ip) 下所有 Rank；指定时 pod_ip 必须同时给出。
+  // 用 optional 是因为 rank_id=0 本身是合法 Rank，需要区分「未指定」与「指定为 0」。
+  optional int32 rank_id = 5;
+}
+
+message ListCacheBlocksResponse {
+  // 查询状态：OK / MISS（范围内无数据）/ UNAVAILABLE。
+  QueryStatus status = 1;
+
+  // 状态补充说明或失败原因。
+  string reason = 2;
+
+  // 按 (pod_ip, rank_id) 升序分组的 Worker 列表。
+  repeated WorkerCacheBlocks workers = 3;
+
+  // 本次返回的 Block 总数（各 worker 之和）。
+  int64 returned_blocks = 4;
+}
+
+// 单个 Worker 持有的 Block 明细集合。
+message WorkerCacheBlocks {
+  // Worker 所在 Pod 的 IP。
+  string pod_ip = 1;
+
+  // Worker 的 attention data-parallel rank 标识。
+  int32 rank_id = 2;
+
+  // 该 Worker 当前持有的 Block 总数。
+  int64 total_blocks = 3;
+
+  // 该 Worker 持有的全部 Block 明细，按 block_hash 升序。
+  repeated CacheBlockDetail blocks = 4;
+}
+
+// 单个 KV Cache Block 的明细。
+message CacheBlockDetail {
+  // 累计前缀 Hash。
+  int64 block_hash = 1;
+
+  // 直接父节点 Hash；链首为空。
+  optional int64 parent_hash = 2;
+
+  // 该 Block 在本 Worker 上的存储介质副本，升序。
+  repeated string media = 3;
+
+  // 最后更新时间，Unix 毫秒。
+  int64 updated_at_ms = 4;
 }

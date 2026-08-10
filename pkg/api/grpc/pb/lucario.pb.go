@@ -585,6 +585,308 @@ func (x *CacheMatch) GetHitRate() float64 {
 	return 0
 }
 
+// 枚举指定范围内 Worker 持有的全部 KV Cache Block。
+type ListCacheBlocksRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 请求唯一标识，仅用于日志追踪。
+	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// 【必填】模型服务名称。
+	ModelService string `protobuf:"bytes,2,opt,name=model_service,json=modelService,proto3" json:"model_service,omitempty"`
+	// 【必填】Worker 角色，不允许 SCHEDULE_ROLE_UNSPECIFIED。
+	Role ScheduleRole `protobuf:"varint,3,opt,name=role,proto3,enum=lucario.ScheduleRole" json:"role,omitempty"`
+	// 【可选】Worker 所在 Pod 的 IP。未指定则返回 (model, role) 下所有 Worker。
+	PodIp *string `protobuf:"bytes,4,opt,name=pod_ip,json=podIp,proto3,oneof" json:"pod_ip,omitempty"`
+	// 【可选】Worker 的 attention data-parallel rank 标识。
+	// 未指定则返回 (model, role, pod_ip) 下所有 Rank；指定时 pod_ip 必须同时给出。
+	// 用 optional 是因为 rank_id=0 本身是合法 Rank，需要区分「未指定」与「指定为 0」。
+	RankId        *int32 `protobuf:"varint,5,opt,name=rank_id,json=rankId,proto3,oneof" json:"rank_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCacheBlocksRequest) Reset() {
+	*x = ListCacheBlocksRequest{}
+	mi := &file_lucario_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCacheBlocksRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCacheBlocksRequest) ProtoMessage() {}
+
+func (x *ListCacheBlocksRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCacheBlocksRequest.ProtoReflect.Descriptor instead.
+func (*ListCacheBlocksRequest) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ListCacheBlocksRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ListCacheBlocksRequest) GetModelService() string {
+	if x != nil {
+		return x.ModelService
+	}
+	return ""
+}
+
+func (x *ListCacheBlocksRequest) GetRole() ScheduleRole {
+	if x != nil {
+		return x.Role
+	}
+	return ScheduleRole_SCHEDULE_ROLE_UNSPECIFIED
+}
+
+func (x *ListCacheBlocksRequest) GetPodIp() string {
+	if x != nil && x.PodIp != nil {
+		return *x.PodIp
+	}
+	return ""
+}
+
+func (x *ListCacheBlocksRequest) GetRankId() int32 {
+	if x != nil && x.RankId != nil {
+		return *x.RankId
+	}
+	return 0
+}
+
+type ListCacheBlocksResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 查询状态：OK / MISS（范围内无数据）/ UNAVAILABLE。
+	Status QueryStatus `protobuf:"varint,1,opt,name=status,proto3,enum=lucario.QueryStatus" json:"status,omitempty"`
+	// 状态补充说明或失败原因。
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// 按 (pod_ip, rank_id) 升序分组的 Worker 列表。
+	Workers []*WorkerCacheBlocks `protobuf:"bytes,3,rep,name=workers,proto3" json:"workers,omitempty"`
+	// 本次返回的 Block 总数（各 worker 之和）。
+	ReturnedBlocks int64 `protobuf:"varint,4,opt,name=returned_blocks,json=returnedBlocks,proto3" json:"returned_blocks,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListCacheBlocksResponse) Reset() {
+	*x = ListCacheBlocksResponse{}
+	mi := &file_lucario_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCacheBlocksResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCacheBlocksResponse) ProtoMessage() {}
+
+func (x *ListCacheBlocksResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCacheBlocksResponse.ProtoReflect.Descriptor instead.
+func (*ListCacheBlocksResponse) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListCacheBlocksResponse) GetStatus() QueryStatus {
+	if x != nil {
+		return x.Status
+	}
+	return QueryStatus_QUERY_STATUS_UNSPECIFIED
+}
+
+func (x *ListCacheBlocksResponse) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ListCacheBlocksResponse) GetWorkers() []*WorkerCacheBlocks {
+	if x != nil {
+		return x.Workers
+	}
+	return nil
+}
+
+func (x *ListCacheBlocksResponse) GetReturnedBlocks() int64 {
+	if x != nil {
+		return x.ReturnedBlocks
+	}
+	return 0
+}
+
+// 单个 Worker 持有的 Block 明细集合。
+type WorkerCacheBlocks struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Worker 所在 Pod 的 IP。
+	PodIp string `protobuf:"bytes,1,opt,name=pod_ip,json=podIp,proto3" json:"pod_ip,omitempty"`
+	// Worker 的 attention data-parallel rank 标识。
+	RankId int32 `protobuf:"varint,2,opt,name=rank_id,json=rankId,proto3" json:"rank_id,omitempty"`
+	// 该 Worker 当前持有的 Block 总数。
+	TotalBlocks int64 `protobuf:"varint,3,opt,name=total_blocks,json=totalBlocks,proto3" json:"total_blocks,omitempty"`
+	// 该 Worker 持有的全部 Block 明细，按 block_hash 升序。
+	Blocks        []*CacheBlockDetail `protobuf:"bytes,4,rep,name=blocks,proto3" json:"blocks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkerCacheBlocks) Reset() {
+	*x = WorkerCacheBlocks{}
+	mi := &file_lucario_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkerCacheBlocks) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkerCacheBlocks) ProtoMessage() {}
+
+func (x *WorkerCacheBlocks) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkerCacheBlocks.ProtoReflect.Descriptor instead.
+func (*WorkerCacheBlocks) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *WorkerCacheBlocks) GetPodIp() string {
+	if x != nil {
+		return x.PodIp
+	}
+	return ""
+}
+
+func (x *WorkerCacheBlocks) GetRankId() int32 {
+	if x != nil {
+		return x.RankId
+	}
+	return 0
+}
+
+func (x *WorkerCacheBlocks) GetTotalBlocks() int64 {
+	if x != nil {
+		return x.TotalBlocks
+	}
+	return 0
+}
+
+func (x *WorkerCacheBlocks) GetBlocks() []*CacheBlockDetail {
+	if x != nil {
+		return x.Blocks
+	}
+	return nil
+}
+
+// 单个 KV Cache Block 的明细。
+type CacheBlockDetail struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 累计前缀 Hash。
+	BlockHash int64 `protobuf:"varint,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"`
+	// 直接父节点 Hash；链首为空。
+	ParentHash *int64 `protobuf:"varint,2,opt,name=parent_hash,json=parentHash,proto3,oneof" json:"parent_hash,omitempty"`
+	// 该 Block 在本 Worker 上的存储介质副本，升序。
+	Media []string `protobuf:"bytes,3,rep,name=media,proto3" json:"media,omitempty"`
+	// 最后更新时间，Unix 毫秒。
+	UpdatedAtMs   int64 `protobuf:"varint,4,opt,name=updated_at_ms,json=updatedAtMs,proto3" json:"updated_at_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CacheBlockDetail) Reset() {
+	*x = CacheBlockDetail{}
+	mi := &file_lucario_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CacheBlockDetail) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CacheBlockDetail) ProtoMessage() {}
+
+func (x *CacheBlockDetail) ProtoReflect() protoreflect.Message {
+	mi := &file_lucario_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CacheBlockDetail.ProtoReflect.Descriptor instead.
+func (*CacheBlockDetail) Descriptor() ([]byte, []int) {
+	return file_lucario_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CacheBlockDetail) GetBlockHash() int64 {
+	if x != nil {
+		return x.BlockHash
+	}
+	return 0
+}
+
+func (x *CacheBlockDetail) GetParentHash() int64 {
+	if x != nil && x.ParentHash != nil {
+		return *x.ParentHash
+	}
+	return 0
+}
+
+func (x *CacheBlockDetail) GetMedia() []string {
+	if x != nil {
+		return x.Media
+	}
+	return nil
+}
+
+func (x *CacheBlockDetail) GetUpdatedAtMs() int64 {
+	if x != nil {
+		return x.UpdatedAtMs
+	}
+	return 0
+}
+
 var File_lucario_proto protoreflect.FileDescriptor
 
 const file_lucario_proto_rawDesc = "" +
@@ -626,7 +928,35 @@ const file_lucario_proto_rawDesc = "" +
 	"\x06pod_ip\x18\x01 \x01(\tR\x05podIp\x12\x17\n" +
 	"\arank_id\x18\x02 \x01(\x05R\x06rankId\x12%\n" +
 	"\x0ematched_blocks\x18\x03 \x01(\x05R\rmatchedBlocks\x12\x19\n" +
-	"\bhit_rate\x18\x04 \x01(\x01R\ahitRate*^\n" +
+	"\bhit_rate\x18\x04 \x01(\x01R\ahitRate\"\xd8\x01\n" +
+	"\x16ListCacheBlocksRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12#\n" +
+	"\rmodel_service\x18\x02 \x01(\tR\fmodelService\x12)\n" +
+	"\x04role\x18\x03 \x01(\x0e2\x15.lucario.ScheduleRoleR\x04role\x12\x1a\n" +
+	"\x06pod_ip\x18\x04 \x01(\tH\x00R\x05podIp\x88\x01\x01\x12\x1c\n" +
+	"\arank_id\x18\x05 \x01(\x05H\x01R\x06rankId\x88\x01\x01B\t\n" +
+	"\a_pod_ipB\n" +
+	"\n" +
+	"\b_rank_id\"\xbe\x01\n" +
+	"\x17ListCacheBlocksResponse\x12,\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x14.lucario.QueryStatusR\x06status\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x124\n" +
+	"\aworkers\x18\x03 \x03(\v2\x1a.lucario.WorkerCacheBlocksR\aworkers\x12'\n" +
+	"\x0freturned_blocks\x18\x04 \x01(\x03R\x0ereturnedBlocks\"\x99\x01\n" +
+	"\x11WorkerCacheBlocks\x12\x15\n" +
+	"\x06pod_ip\x18\x01 \x01(\tR\x05podIp\x12\x17\n" +
+	"\arank_id\x18\x02 \x01(\x05R\x06rankId\x12!\n" +
+	"\ftotal_blocks\x18\x03 \x01(\x03R\vtotalBlocks\x121\n" +
+	"\x06blocks\x18\x04 \x03(\v2\x19.lucario.CacheBlockDetailR\x06blocks\"\xa1\x01\n" +
+	"\x10CacheBlockDetail\x12\x1d\n" +
+	"\n" +
+	"block_hash\x18\x01 \x01(\x03R\tblockHash\x12$\n" +
+	"\vparent_hash\x18\x02 \x01(\x03H\x00R\n" +
+	"parentHash\x88\x01\x01\x12\x14\n" +
+	"\x05media\x18\x03 \x03(\tR\x05media\x12\"\n" +
+	"\rupdated_at_ms\x18\x04 \x01(\x03R\vupdatedAtMsB\x0e\n" +
+	"\f_parent_hash*^\n" +
 	"\fScheduleRole\x12\x1d\n" +
 	"\x19SCHEDULE_ROLE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10SCHEDULE_ROLE_PD\x10\x01\x12\x19\n" +
@@ -636,10 +966,11 @@ const file_lucario_proto_rawDesc = "" +
 	"\x0fQUERY_STATUS_OK\x10\x01\x12\x15\n" +
 	"\x11QUERY_STATUS_MISS\x10\x02\x12\x1e\n" +
 	"\x1aQUERY_STATUS_VIEW_MISMATCH\x10\x03\x12\x1c\n" +
-	"\x18QUERY_STATUS_UNAVAILABLE\x10\x042\xda\x01\n" +
+	"\x18QUERY_STATUS_UNAVAILABLE\x10\x042\xb0\x02\n" +
 	"\x0eLucarioService\x12l\n" +
 	"\x17GetCurrentEngineMetrics\x12'.lucario.GetCurrentEngineMetricsRequest\x1a(.lucario.GetCurrentEngineMetricsResponse\x12Z\n" +
-	"\x11QueryCacheMatches\x12!.lucario.QueryCacheMatchesRequest\x1a\".lucario.QueryCacheMatchesResponseBGZEgit.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/grpc/pb;pbb\x06proto3"
+	"\x11QueryCacheMatches\x12!.lucario.QueryCacheMatchesRequest\x1a\".lucario.QueryCacheMatchesResponse\x12T\n" +
+	"\x0fListCacheBlocks\x12\x1f.lucario.ListCacheBlocksRequest\x1a .lucario.ListCacheBlocksResponseBGZEgit.corp.kuaishou.com/cloud/containercloud/lucario/pkg/api/grpc/pb;pbb\x06proto3"
 
 var (
 	file_lucario_proto_rawDescOnce sync.Once
@@ -654,7 +985,7 @@ func file_lucario_proto_rawDescGZIP() []byte {
 }
 
 var file_lucario_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_lucario_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_lucario_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_lucario_proto_goTypes = []any{
 	(ScheduleRole)(0),                       // 0: lucario.ScheduleRole
 	(QueryStatus)(0),                        // 1: lucario.QueryStatus
@@ -665,22 +996,32 @@ var file_lucario_proto_goTypes = []any{
 	(*CacheCandidate)(nil),                  // 6: lucario.CacheCandidate
 	(*QueryCacheMatchesResponse)(nil),       // 7: lucario.QueryCacheMatchesResponse
 	(*CacheMatch)(nil),                      // 8: lucario.CacheMatch
+	(*ListCacheBlocksRequest)(nil),          // 9: lucario.ListCacheBlocksRequest
+	(*ListCacheBlocksResponse)(nil),         // 10: lucario.ListCacheBlocksResponse
+	(*WorkerCacheBlocks)(nil),               // 11: lucario.WorkerCacheBlocks
+	(*CacheBlockDetail)(nil),                // 12: lucario.CacheBlockDetail
 }
 var file_lucario_proto_depIdxs = []int32{
-	4, // 0: lucario.GetCurrentEngineMetricsResponse.instances:type_name -> lucario.EngineMetricsInstance
-	0, // 1: lucario.QueryCacheMatchesRequest.role:type_name -> lucario.ScheduleRole
-	6, // 2: lucario.QueryCacheMatchesRequest.candidates:type_name -> lucario.CacheCandidate
-	1, // 3: lucario.QueryCacheMatchesResponse.status:type_name -> lucario.QueryStatus
-	8, // 4: lucario.QueryCacheMatchesResponse.matches:type_name -> lucario.CacheMatch
-	2, // 5: lucario.LucarioService.GetCurrentEngineMetrics:input_type -> lucario.GetCurrentEngineMetricsRequest
-	5, // 6: lucario.LucarioService.QueryCacheMatches:input_type -> lucario.QueryCacheMatchesRequest
-	3, // 7: lucario.LucarioService.GetCurrentEngineMetrics:output_type -> lucario.GetCurrentEngineMetricsResponse
-	7, // 8: lucario.LucarioService.QueryCacheMatches:output_type -> lucario.QueryCacheMatchesResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	4,  // 0: lucario.GetCurrentEngineMetricsResponse.instances:type_name -> lucario.EngineMetricsInstance
+	0,  // 1: lucario.QueryCacheMatchesRequest.role:type_name -> lucario.ScheduleRole
+	6,  // 2: lucario.QueryCacheMatchesRequest.candidates:type_name -> lucario.CacheCandidate
+	1,  // 3: lucario.QueryCacheMatchesResponse.status:type_name -> lucario.QueryStatus
+	8,  // 4: lucario.QueryCacheMatchesResponse.matches:type_name -> lucario.CacheMatch
+	0,  // 5: lucario.ListCacheBlocksRequest.role:type_name -> lucario.ScheduleRole
+	1,  // 6: lucario.ListCacheBlocksResponse.status:type_name -> lucario.QueryStatus
+	11, // 7: lucario.ListCacheBlocksResponse.workers:type_name -> lucario.WorkerCacheBlocks
+	12, // 8: lucario.WorkerCacheBlocks.blocks:type_name -> lucario.CacheBlockDetail
+	2,  // 9: lucario.LucarioService.GetCurrentEngineMetrics:input_type -> lucario.GetCurrentEngineMetricsRequest
+	5,  // 10: lucario.LucarioService.QueryCacheMatches:input_type -> lucario.QueryCacheMatchesRequest
+	9,  // 11: lucario.LucarioService.ListCacheBlocks:input_type -> lucario.ListCacheBlocksRequest
+	3,  // 12: lucario.LucarioService.GetCurrentEngineMetrics:output_type -> lucario.GetCurrentEngineMetricsResponse
+	7,  // 13: lucario.LucarioService.QueryCacheMatches:output_type -> lucario.QueryCacheMatchesResponse
+	10, // 14: lucario.LucarioService.ListCacheBlocks:output_type -> lucario.ListCacheBlocksResponse
+	12, // [12:15] is the sub-list for method output_type
+	9,  // [9:12] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_lucario_proto_init() }
@@ -689,13 +1030,15 @@ func file_lucario_proto_init() {
 		return
 	}
 	file_lucario_proto_msgTypes[2].OneofWrappers = []any{}
+	file_lucario_proto_msgTypes[7].OneofWrappers = []any{}
+	file_lucario_proto_msgTypes[10].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_lucario_proto_rawDesc), len(file_lucario_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   7,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
