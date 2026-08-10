@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/config"
+	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/leader"
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/redis"
 )
 
@@ -31,9 +32,32 @@ func runCleanup(_ []string) error {
 	}
 	defer client.Close()
 
-	if err := client.GetClient().FlushDB().Err(); err != nil {
-		return fmt.Errorf("flushdb: %w", err)
+	rc := client.GetClient()
+	var cursor uint64
+	var deleted int
+	for {
+		var keys []string
+		keys, cursor, err = rc.Scan(cursor, "*", 100).Result()
+		if err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+		var toDelete []string
+		for _, k := range keys {
+			if k != leader.RedisKey {
+				toDelete = append(toDelete, k)
+			}
+		}
+		if len(toDelete) > 0 {
+			n, e := rc.Del(toDelete...).Result()
+			if e != nil {
+				return fmt.Errorf("del: %w", e)
+			}
+			deleted += int(n)
+		}
+		if cursor == 0 {
+			break
+		}
 	}
-	fmt.Println("all keys deleted")
+	fmt.Printf("deleted %d keys (skipped %s)\n", deleted, leader.RedisKey)
 	return nil
 }
