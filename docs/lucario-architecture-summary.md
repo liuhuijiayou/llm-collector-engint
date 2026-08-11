@@ -4,7 +4,7 @@
 
 ## 1. 系统定位
 
-Lucario 不直接连接推理引擎。SGLang 通过 ZMQ PUB 产生 KV Cache 事件，`llm-engine-collector` 负责首次消费、补充 `cluster_name` 与 `pod_uid`，再将 typed msgpack envelope 写入 Kafka。Lucario 从 Kafka 间接消费事件，维护进程内 PrefixHash 索引，并每 30 秒把完整内存 checkpoint 写入 Redis。
+Lucario 不直接连接推理引擎。SGLang 通过 ZMQ PUB 产生 KV Cache 事件，`llm-engine-collector` 负责首次消费、补充 `cluster_name` 与 `pod_uid`，再将 typed msgpack envelope 写入 Kafka。Lucario 从 Kafka 间接消费事件，维护进程内 PrefixHash 索引，并每 10 分钟把完整内存 checkpoint 写入 Redis。
 
 - Kafka 是可重放的持久化输入和恢复事实源。
 - Redis 保存 leader lease 与 KV snapshot，不属于在线查询路径；sequence cursor 只驻留内存。
@@ -29,7 +29,7 @@ Lucario 不直接连接推理引擎。SGLang 通过 ZMQ PUB 产生 KV Cache 事�
 | B · Decode & Normalize | `pkg/kvevent` | 将透明传输的 payload 解码为 SGLang 原生 `KVEventBatch`。 |
 | C · Sequence Cursor | `pkg/cursor` | 按 instance/rank 去重；连续序列正常推进，gap 告警后继续应用，保留 stale 与 clear barrier 处理显式数据错误。 |
 | D · In-memory Index | `pkg/kvcache` | 原子维护 PrefixHash 正向节点索引和 worker 反向索引；查询算法暂时置空。 |
-| E · Periodic Snapshot | `pkg/kvsnapshot` | 每 30 秒写一代 versioned 全量快照；active 损坏时回退 previous。 |
+| E · Periodic Snapshot | `pkg/kvsnapshot` | 每 10 分钟写一代 versioned 全量快照；active 损坏时回退 previous。 |
 | F · Recovery | `pkg/kvsnapshot` | leader 启动时 best-effort 恢复最近完整 snapshot；无可用快照时从空内存启动。 |
 
 一条可信变更的提交顺序是：`Evaluate → Validate → Memory Apply → Cursor Commit → Kafka Commit`。整个 batch 在一次内存写锁内按 EventIndex 发布，查询不会读到半个 batch；Redis 完全退出事件热路径。

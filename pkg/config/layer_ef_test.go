@@ -101,11 +101,11 @@ func TestLayerEFDurationDefaults(t *testing.T) {
 	if got := cfg.RedisCursorTTL(); got != 72*time.Hour {
 		t.Errorf("RedisCursorTTL=%v, want 72h", got)
 	}
-	if got := cfg.RedisSnapshotInterval(); got != 30*time.Second {
-		t.Errorf("RedisSnapshotInterval=%v, want 30s", got)
+	if got := cfg.RedisSnapshotInterval(); got != 10*time.Minute {
+		t.Errorf("RedisSnapshotInterval=%v, want 10m", got)
 	}
-	if got := cfg.RedisSnapshotGenerationTTL(); got != 7*24*time.Hour {
-		t.Errorf("RedisSnapshotGenerationTTL=%v, want 7d", got)
+	if got := cfg.RedisSnapshotGenerationTTL(); got != 24*time.Hour {
+		t.Errorf("RedisSnapshotGenerationTTL=%v, want 24h", got)
 	}
 }
 

@@ -66,7 +66,7 @@ Redis ◄─► snapshot + cursor ───────┤
 | B: Decode & Normalize | `pkg/kvevent` | 从信封 `Payload` 再解一层 msgpack，得到 SGLang 原生 `KVEventBatch` |
 | C: Sequence Cursor | `pkg/cursor` | 按 `(InstanceName, AttnDPRank)` 去重、判断连续性、识别 gap、stale 和 clear barrier |
 | D: In-memory Index | `pkg/kvcache` | 原子维护 PrefixHash 正向节点索引和 worker 反向索引；查询暂时置空 |
-| E: Periodic Snapshot | `pkg/kvsnapshot` | 每 30 秒生成 versioned 全量 checkpoint，保留 active 与 previous 两代 |
+| E: Periodic Snapshot | `pkg/kvsnapshot` | 每 10 分钟生成 versioned 全量 checkpoint，保留 active 与 previous 两代 |
 | F: Snapshot Recovery | `pkg/kvsnapshot` | leader 启动时恢复最近一代完整 checkpoint；无可用快照时从空 Cache 启动 |
 
 ### 3.1 事件与游标语义
@@ -139,13 +139,14 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 
 | Key | 类型 | 用途 |
 | --- | --- | --- |
-| `{prefix}kv:full-snapshot:active` | String | 当前完整 generation ID |
-| `{prefix}kv:full-snapshot:previous` | String | 上一代完整 generation ID，供损坏回退 |
+| `{prefix}kv:full-snapshot:pointer` | MsgPack String | 单 Key 保存当前与上一代 generation ID，供原子发布和损坏回退 |
 | `{prefix}kv:full-snapshot:gen:{id}:manifest` | String | 版本、分块数、长度和 SHA-256 |
 | `{prefix}kv:full-snapshot:gen:{id}:chunk:{n}` | String | MsgPack 全量快照分块 |
 | `lucario:leader` | String + TTL | 全局 leader lease；不受 `redis_sink_prefix` 影响 |
 
-快照以 MsgPack payload 分块保存，manifest 带 SHA-256；active 损坏时回退 previous。恢复从唯一 placement 列表重建正反向索引。
+快照以 MsgPack payload 分块保存，manifest 带 SHA-256；pointer 使用单 Key Lua CAS
+发布，active 损坏时回退 previous。旧版 active/previous 双 Key 会在首次成功保存时
+自动迁移。恢复从唯一 placement 列表重建正反向索引。
 
 更多编码和幂等写入细节见 [layer-e-redis-sink.md](layer-e-redis-sink.md)，恢复细节见 [layer-f-recovery-observation.md](layer-f-recovery-observation.md)。
 
@@ -158,7 +159,7 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 3. 创建 KV Cache、Metrics、Kafka Consumer 和 KESS gRPC server，但此时 API 仍 inactive/not-ready。
 4. 竞争 Redis leader lease；未在启动期限内获得 lease 则启动失败。
 5. 获得 lease 后，在 Kafka 启动前尝试恢复最近完整 snapshot；Redis 不可用时允许空 Cache 启动。
-6. 启动 30 秒周期快照任务和稳定 group 的 Kafka Consumer。
+6. 启动 10 分钟周期快照任务和稳定 group 的 Kafka Consumer。
 7. 启动并注册 KESS gRPC server，然后打开 gRPC active、HTTP active 和 `/healthz` ready。
 
 ### 6.2 运行与失败
@@ -202,8 +203,8 @@ Redis key 使用 `redis_sink_prefix` 加业务前缀，主要结构如下：
 | `redis_sink_enabled` | 启用周期性快照写入（兼容旧配置名） | 未配置时开启 |
 | `recovery_enabled` | 启动时加载完整快照 | 未配置时开启 |
 | `redis_sink_prefix` | KV snapshot key 环境隔离前缀 | 空串 |
-| `redis_snapshot_interval_seconds` | 完整快照周期 | 30 秒 |
-| `redis_snapshot_generation_ttl_seconds` | generation 数据兜底回收周期 | 7 天，必须长于快照周期 |
+| `redis_snapshot_interval_seconds` | 完整快照周期 | 10 分钟 |
+| `redis_snapshot_generation_ttl_seconds` | generation 数据兜底回收周期 | 24 小时，必须长于快照周期 |
 | `recovery_timeout_seconds` | 近似恢复启动预算；超时后空 Cache 启动 | 5 秒 |
 | `kv_prefix_ttl_enabled` | 启用 WorkerPrefix TTL 兜底回收 | 未配置时开启 |
 | `kv_prefix_ttl_seconds` | 单个 WorkerPrefix 无刷新时的最长存活时间 | 24 小时 |
