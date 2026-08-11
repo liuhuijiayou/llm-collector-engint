@@ -18,5 +18,5 @@ FROM registry.corp.kuaishou.com/ksbase/os/os/kwaios:1.0.1-runner
 RUN curl -fL --retry 3 --retry-connrefused -o /usr/local/bin/kcsize http://bs3-hb1.internal/image-kcsize/kcsize && \
     chmod a+x /usr/local/bin/kcsize && ln -sf /usr/local/bin/kcsize /usr/local/sbin/kcsize
 COPY --from=go-builder /lucario /usr/local/bin/lucario
-ENV START_COMMAND=/usr/local/bin/lucario
+ENV START_COMMAND="/usr/local/bin/lucario server"
 ENTRYPOINT ["/usr/local/bin/kcsize", "api"]
