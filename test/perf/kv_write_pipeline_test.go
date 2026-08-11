@@ -281,12 +281,86 @@ func assertPipeline4000State(b *testing.B, fixture pipelineFixture, p *pipeline4
 // b.Loop() 内每次迭代只调用一次 Service.Handle()，不重建 fixture，
 // 测量的是「缓存已有数据、消息幂等刷新」的稳态路径。
 
-// BenchmarkHandleMessage4000 运行 4 个子测试，每个子测试对应一种 4000-event 消息类型。
+// BenchmarkHandleMessage4000 运行 5 个子测试，每个子测试对应一种 4000-event 消息类型。
 func BenchmarkHandleMessage4000(b *testing.B) {
 	b.Run("RootBlocks", benchmarkHandle4000RootBlocks)
+	b.Run("NewRootBlocks", benchmarkHandle4000NewRootBlocks)
 	b.Run("LinearChain", benchmarkHandle4000LinearChain)
 	b.Run("FanOutChain", benchmarkHandle4000FanOutChain)
 	b.Run("Mixed", benchmarkHandle4000Mixed)
+}
+
+// benchmarkHandle4000NewRootBlocks 测量「全新 Service 处理一条 4000 新增根块消息」
+// 的真实成本：每次计时外创建空 Service，计时内只处理一条 4000 Event 新增消息，
+// 覆盖真实新建 WorkerPrefix 和 Media map 的成本，避免热缓存掩盖首写开销。
+//
+// 每轮迭代使用独立的 Service 和独立 hash 空间，避免 cursor 重复和 parent 冲突。
+func benchmarkHandle4000NewRootBlocks(b *testing.B) {
+	// 计时外预编码 4000 新增根块 payload；每轮迭代只新建 Service 并 Handle 一次。
+	// 为了避免跨轮 cursor 重复（Duplicate），每轮使用独立 hashBase，
+	// 因此需要预编码 N 个不同 payload。
+	b.StopTimer()
+	const hashBaseStep = int64(4000)
+	// 预编码若干 payload 轮换使用：足够覆盖 b.N，但避免无限内存。
+	// 实际每轮只取一个，按 (i % poolSize) 复用。
+	const poolSize = 64
+	payloads := make([][]byte, poolSize)
+	for i := range poolSize {
+		payloads[i] = build4000RootPayload(b, int64(i+1)*hashBaseStep)
+	}
+	// 每轮独立的 Clear payload（AllBlocksCleared），用于建立 cursor 基线。
+	clearPayload := buildAllClearedPayload(b)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := range b.N {
+		b.StopTimer()
+		fixture := newPipelineFixture()
+		// 用 AllBlocksCleared 建立该 Service 的 cursor 基线，避免 Baseline 决策路径差异。
+		clearMsg := events.KafkaKVEventMessage{
+			ClusterName:  benchmarkCluster,
+			PodUID:       benchmarkPodUID,
+			InstanceName: benchmarkInstance,
+			Sequence:     1,
+			Payload:      clearPayload,
+		}
+		if r := fixture.service.Handle(clearMsg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("clear disposition=%v err=%v", r.Disposition, r.Err)
+		}
+		payload := payloads[i%poolSize]
+		msg := events.KafkaKVEventMessage{
+			ClusterName:  benchmarkCluster,
+			PodUID:       benchmarkPodUID,
+			InstanceName: benchmarkInstance,
+			Sequence:     2,
+			Payload:      payload,
+		}
+		b.StartTimer()
+
+		if r := fixture.service.Handle(msg, true); r.Disposition != events.Ack || r.Err != nil {
+			b.Fatalf("Handle disposition=%v err=%v", r.Disposition, r.Err)
+		}
+
+		b.StopTimer()
+		// 校验本轮状态：cursor 推进到 2，节点数 4000。
+		key := cursor.Key{ModelName: benchmarkModel, PodIP: benchmarkInstance, RankID: 0}
+		snap := fixture.service.Cursors().Snapshot(key)
+		if snap.State != cursor.StateHealthy || snap.LastSequence != 2 {
+			b.Fatalf("cursor=%+v, want Healthy|seq=2", snap)
+		}
+		nodes, _ := fixture.service.Cache().Snapshot(benchmarkModel)
+		if got := len(nodes); got != 4000 {
+			b.Fatalf("cache nodes=%d, want 4000", got)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(4000, "events/op")
+	elapsed := b.Elapsed()
+	if elapsed > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "messages/s")
+	}
 }
 
 // benchmarkHandle4000RootBlocks 测量 4000 个独立根块（parent=nil）的写入耗时。
@@ -435,6 +509,18 @@ func benchmarkHandle4000Mixed(b *testing.B) {
 
 // ── Payload 构造 helpers ─────────────────────────────────────────────────────
 
+// buildAllClearedPayload 构造只含一个 AllBlocksCleared 事件的 msgpack payload。
+func buildAllClearedPayload(b *testing.B) []byte {
+	b.Helper()
+	p, err := msgpack.Marshal([]interface{}{
+		float64(1), []interface{}{[]interface{}{"AllBlocksCleared"}}, 0,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return p
+}
+
 // build4000RootPayload 构造 4000 个独立根块的 msgpack payload。
 // hashBase 决定 hash 起始值（hash = hashBase..hashBase+3999），避免跨子测试冲突。
 func build4000RootPayload(b *testing.B, hashBase int64) []byte {
@@ -536,7 +622,12 @@ func newPipelineFixture() pipelineFixture {
 type benchmarkLookup struct{}
 
 func (benchmarkLookup) GetInstance(string, string) (discovery.Instance, bool) {
-	return discovery.Instance{ModelName: benchmarkModel, ClusterName: benchmarkCluster, PodUID: benchmarkPodUID}, true
+	return discovery.Instance{
+		ModelName:   benchmarkModel,
+		ClusterName: benchmarkCluster,
+		PodUID:      benchmarkPodUID,
+		PodIP:       benchmarkInstance,
+	}, true
 }
 
 func initializePipeline(b *testing.B, service *kvcache.Service, storePayload []byte) uint64 {

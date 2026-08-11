@@ -109,6 +109,7 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) (resul
 		svc.sampleKVMsg(ctx, evaluation, result)
 	}()
 
+	// model、worker、state 各只解析一次，传给内部处理函数，避免重复 Load/LoadOrStore。
 	model := svc.cache.getOrCreateModel(ctx.modelKey)
 	worker := workerKeyFromCursor(ctx.key)
 	model.lifecycleMu.RLock()
@@ -123,7 +124,7 @@ func (svc *Service) Handle(msg events.KafkaKVEventMessage, isLeader bool) (resul
 	}
 
 	evaluation = svc.cursors.Evaluate(ctx.key, msg.Sequence, clearBarrier)
-	result = svc.executeDecision(ctx, evaluation)
+	result = svc.executeDecision(ctx, evaluation, state)
 	slog.Debug("handled kv event",
 		"instance", ctx.message.InstanceName,
 		"sequence", ctx.message.Sequence,
@@ -255,7 +256,8 @@ func (svc *Service) handleInvalidClearBarrier(ctx handleContext, err error) even
 
 // executeDecision 将 Layer C 的游标决策映射为 Layer D 操作和 Kafka disposition。
 // Duplicate/Stale 直接 Ack，其余需要副作用的决策交给专用处理函数。
-func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluation) events.Result {
+// state 由 Handle 在锁内解析后传入，避免内部函数重复 getOrCreateModel/getOrCreateWorker。
+func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluation, state *WorkerState) events.Result {
 	switch evaluation.Decision {
 	case cursor.DecisionDuplicate, cursor.DecisionStale:
 		// Duplicate 表示该序号已经成功处理过；Stale 只保留给非法数据等显式错误，
@@ -264,20 +266,20 @@ func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluat
 	case cursor.DecisionGap:
 		// 当前序号不连续。记录缺失范围后仍应用本批事件，并在内存成功后
 		// 直接把 Cursor 推进到当前序号。
-		return svc.handleGap(ctx, evaluation)
+		return svc.handleGap(ctx, evaluation, state)
 	case cursor.DecisionBaseline:
 		// 启动后没有持久化 Cursor 可供判断此前是否缺消息。第一条观察到的
 		// placement 直接作为本地基线，不产生无法证实的 Gap 告警。
-		return svc.handleApply(ctx, evaluation)
+		return svc.handleApply(ctx, evaluation, state)
 	case cursor.DecisionClearBarrier:
 		// 独立的 AllBlocksCleared 是可信重置点：先清空 Layer D，再重置 Cursor 并恢复 Healthy。
-		return svc.handleClearBarrier(ctx, evaluation)
+		return svc.handleClearBarrier(ctx, evaluation, state)
 	case cursor.DecisionApply:
 		// 序号连续且流处于 Healthy：先应用领域事件，成功后再推进 Cursor。
-		return svc.handleApply(ctx, evaluation)
+		return svc.handleApply(ctx, evaluation, state)
 	case cursor.DecisionSynthetic:
 		// sequence=0 的合成事件可应用，但不属于连续序列，因此不能推进 Cursor。
-		return svc.handleSynthetic(ctx)
+		return svc.handleSynthetic(ctx, state)
 	default:
 		// 未识别的决策属于程序错误。Drop 当前消息，避免执行未定义的副作用。
 		return events.Result{
@@ -290,22 +292,22 @@ func (svc *Service) executeDecision(ctx handleContext, evaluation cursor.Evaluat
 // handleGap 记录缺失序号范围，然后按 best-effort placement 语义照常应用当前批次。
 // 丢失的 Store 可能造成 false negative，丢失的 Remove 由 placement TTL 后续收敛；
 // Cursor 在内存 batch 成功后直接跳到当前序号。
-func (svc *Service) handleGap(ctx handleContext, evaluation cursor.Evaluation) events.Result {
+func (svc *Service) handleGap(ctx handleContext, evaluation cursor.Evaluation, state *WorkerState) events.Result {
 	snapshot := svc.cursors.Snapshot(ctx.key)
 	slog.Warn("kv sequence gap: apply received batch and advance best-effort cursor",
 		"instance", ctx.message.InstanceName, "attn_dp_rank", ctx.batch.AttnDpRank,
 		"last_sequence", snapshot.LastSequence,
 		"received_sequence", ctx.message.Sequence,
 		"missing_start", evaluation.MissingStart, "missing_end", evaluation.MissingEnd)
-	return svc.handleApply(ctx, evaluation)
+	return svc.handleApply(ctx, evaluation, state)
 }
 
 // handleClearBarrier 直接清理正式内存并重置 Cursor。Redis 已退出事件热路径，
 // 周期性完整快照会异步捕获清理后的状态。
-func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	model := svc.cache.getOrCreateModel(ctx.modelKey)
-	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
-	state.clearLocked(ctx.modelName, workerKeyFromCursor(ctx.key))
+// 热路径直接清空 prefixes，不构造 Delta、不排序 Hash、不刷新 lastAccess：
+// LRU 活跃信号仅由 RPC 查询 (longestPrefixMatch) 更新，Clear 不干扰淘汰序。
+func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Evaluation, state *WorkerState) events.Result {
+	clear(state.prefixes)
 	if err := svc.cursors.CommitClearBarrier(evaluation); err != nil {
 		return events.Result{Disposition: events.Retry, Err: err}
 	}
@@ -314,9 +316,7 @@ func (svc *Service) handleClearBarrier(ctx handleContext, evaluation cursor.Eval
 
 // handleApply 在一次内存写锁内直接应用完整 batch，再推进内存 Cursor。
 // Redis 已退出事件热路径；进程崩溃后由最近一次周期快照近似恢复。
-func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation) events.Result {
-	model := svc.cache.getOrCreateModel(ctx.modelKey)
-	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
+func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation, state *WorkerState) events.Result {
 	if err := svc.cache.applyBatchDirectLocked(workerKeyFromCursor(ctx.key), ctx.batch, state); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}
@@ -327,9 +327,7 @@ func (svc *Service) handleApply(ctx handleContext, evaluation cursor.Evaluation)
 }
 
 // handleSynthetic 应用 sequence=0 的合成事件，但不推进任何 Cursor。
-func (svc *Service) handleSynthetic(ctx handleContext) events.Result {
-	model := svc.cache.getOrCreateModel(ctx.modelKey)
-	state := model.getOrCreateWorker(workerKeyFromCursor(ctx.key))
+func (svc *Service) handleSynthetic(ctx handleContext, state *WorkerState) events.Result {
 	if err := svc.cache.applyBatchDirectLocked(workerKeyFromCursor(ctx.key), ctx.batch, state); err != nil {
 		return svc.handleApplyError(ctx, err)
 	}

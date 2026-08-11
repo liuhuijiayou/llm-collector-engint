@@ -28,6 +28,25 @@ func BenchmarkDecodeBatch(b *testing.B) {
 	}
 }
 
+// BenchmarkDecodeBatch4000EventsOneHash 固定 4000 events × 1 hash/event，
+// 对齐线上压测主场景的解码输入规模，便于和 Handle 路径基准同口径对比。
+func BenchmarkDecodeBatch4000EventsOneHash(b *testing.B) {
+	payload := benchmarkBatchPayload(b, 4000, 1)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+
+	for b.Loop() {
+		batch, err := DecodeBatch(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(batch.Events) != 4000 {
+			b.Fatalf("events=%d, want 4000", len(batch.Events))
+		}
+	}
+}
+
 func BenchmarkDecodeStoredHashes(b *testing.B) {
 	for _, hashCount := range []int{1, 8, 64, 256} {
 		b.Run(fmt.Sprintf("Hashes_%d", hashCount), func(b *testing.B) {

@@ -71,6 +71,10 @@ func newWorkerState() *WorkerState {
 }
 
 func (c *ModelCache) getOrCreateWorker(worker WorkerKey) *WorkerState {
+	// 热路径：Worker 几乎总是已存在，先 Load 避免每次都构造候选对象。
+	if existing, ok := c.workers.Load(worker); ok {
+		return existing.(*WorkerState)
+	}
 	created := newWorkerState()
 	actual, _ := c.workers.LoadOrStore(worker, created)
 	return actual.(*WorkerState)
@@ -93,6 +97,10 @@ func (c *Cache) findModel(key ModelKey) (*ModelCache, bool) {
 }
 
 func (c *Cache) getOrCreateModel(key ModelKey) *ModelCache {
+	// 热路径：Model 几乎总是已存在，先 Load 避免每次都构造候选对象。
+	if existing, ok := c.models.Load(key); ok {
+		return existing.(*ModelCache)
+	}
 	created := newModelCache()
 	actual, _ := c.models.LoadOrStore(key, created)
 	return actual.(*ModelCache)
@@ -172,6 +180,12 @@ func (c *Cache) ClearRank(modelName string, worker WorkerKey) (StagedDelta, erro
 	return state.clearLocked(modelName, worker), nil
 }
 
+// clearLocked 幂等清空当前 worker/rank 的全部 placement，并构造 StagedDelta 供
+// 需要差异的调用方使用。Clear 热路径（handleClearBarrier）不构造 Delta，直接
+// clear(prefixes)（见 service.go）。
+//
+// Clear 不刷新 lastAccess —— LRU 活跃信号仅由 RPC 查询 (longestPrefixMatch)
+// 更新，写入/Clear 路径不干扰淘汰序。
 func (s *WorkerState) clearLocked(modelName string, worker WorkerKey) StagedDelta {
 	delta := newStagedDelta(modelName, worker)
 	delta.Cleared = true
@@ -190,7 +204,9 @@ func (s *WorkerState) clearLocked(modelName string, worker WorkerKey) StagedDelt
 }
 
 func (s *WorkerState) validateBatchLocked(batch kvevent.KVEventBatch) error {
-	proposedParents := make(map[PrefixHash]*PrefixHash)
+	// proposedParent 用值类型记录 batch 内已提议的 parent，避免每个 Hash 都
+	// clonePrefixHash 出一个临时 *PrefixHash；hasParent=false 表示根块。
+	proposedParents := make(map[PrefixHash]proposedParent)
 	for eventIndex, event := range batch.Events {
 		switch event.Kind {
 		case kvevent.KindBlockStored:
@@ -200,20 +216,26 @@ func (s *WorkerState) validateBatchLocked(batch kvevent.KVEventBatch) error {
 			if event.Medium == "" {
 				return fmt.Errorf("%w: event[%d] BlockStored has empty medium", ErrInvalidEvent, eventIndex)
 			}
-			parent := prefixHashFromInt64(event.Parent)
+			var parentHash PrefixHash
+			hasParent := event.Parent != nil
+			if hasParent {
+				parentHash = PrefixHash(*event.Parent)
+			}
 			for hashIndex, rawHash := range event.Hashes {
 				hash := PrefixHash(rawHash)
-				if parent != nil && hash == *parent {
+				if hasParent && hash == parentHash {
 					return fmt.Errorf("%w: event[%d] hash[%d]=%d references itself as parent", ErrInvalidEvent, eventIndex, hashIndex, hash)
 				}
-				if prefix := s.prefixes[hash]; prefix != nil && !sameParent(prefix.ParentHash, parent) {
-					return &ParentConflictError{Hash: hash, ExistingParent: clonePrefixHash(prefix.ParentHash), IncomingParent: clonePrefixHash(parent)}
+				if prefix := s.prefixes[hash]; prefix != nil && !sameParentScalar(prefix.ParentHash, parentHash, hasParent) {
+					return &ParentConflictError{Hash: hash, ExistingParent: clonePrefixHash(prefix.ParentHash), IncomingParent: clonePrefixHashScalar(parentHash, hasParent)}
 				}
-				if existing, exists := proposedParents[hash]; exists && !sameParent(existing, parent) {
-					return &ParentConflictError{Hash: hash, ExistingParent: clonePrefixHash(existing), IncomingParent: clonePrefixHash(parent)}
+				if existing, exists := proposedParents[hash]; exists && !sameParentValue(existing, proposedParent{parent: parentHash, hasParent: hasParent}) {
+					return &ParentConflictError{Hash: hash, ExistingParent: clonePrefixHashScalar(existing.parent, existing.hasParent), IncomingParent: clonePrefixHashScalar(parentHash, hasParent)}
 				}
-				proposedParents[hash] = clonePrefixHash(parent)
-				parent = prefixHashPointer(hash)
+				proposedParents[hash] = proposedParent{parent: parentHash, hasParent: hasParent}
+				// 链式 parent：下一个 hash 的 parent 是当前 hash。
+				parentHash = hash
+				hasParent = true
 			}
 		case kvevent.KindBlockRemoved:
 			if len(event.Hashes) == 0 {
@@ -240,12 +262,23 @@ func (s *WorkerState) applyBatchLocked(worker WorkerKey, batch kvevent.KVEventBa
 }
 
 func (s *WorkerState) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, updatedAt time.Time, delta *StagedDelta) {
-	parent := prefixHashFromInt64(event.Parent)
+	// 标量 parent + hasParent 标志：避免在循环里反复 clonePrefixHash / prefixHashPointer。
+	// 仅在创建新 WorkerPrefix 且有 parent 时，才为长期状态分配一个稳定的 *PrefixHash。
+	var parentHash PrefixHash
+	hasParent := event.Parent != nil
+	if hasParent {
+		parentHash = PrefixHash(*event.Parent)
+	}
 	for _, rawHash := range event.Hashes {
 		hash := PrefixHash(rawHash)
 		prefix := s.prefixes[hash]
 		if prefix == nil {
-			prefix = &WorkerPrefix{ParentHash: clonePrefixHash(parent), Media: make(map[string]struct{})}
+			var parentPtr *PrefixHash
+			if hasParent {
+				p := parentHash // 复制到堆，由 WorkerPrefix.ParentHash 独占
+				parentPtr = &p
+			}
+			prefix = &WorkerPrefix{ParentHash: parentPtr, Media: make(map[string]struct{})}
 			s.prefixes[hash] = prefix
 		}
 		prefix.Media[event.Medium] = struct{}{}
@@ -253,7 +286,9 @@ func (s *WorkerState) applyStoreLocked(worker WorkerKey, event kvevent.KVEvent, 
 		if delta != nil {
 			delta.addPut(hash, prefix.ParentHash, event.Medium, updatedAt)
 		}
-		parent = prefixHashPointer(hash)
+		// 链式 parent：下一个 hash 的 parent 是当前 hash。
+		parentHash = hash
+		hasParent = true
 	}
 }
 
@@ -264,9 +299,10 @@ func (s *WorkerState) applyRemoveLocked(rawHashes []int64, delta *StagedDelta) {
 		if prefix == nil {
 			continue
 		}
-		media := sortedMedia(prefix.Media)
 		delete(s.prefixes, hash)
+		// sortedMedia 仅在需要构造 Delta 时执行；热路径（delta=nil）跳过排序和切片分配。
 		if delta != nil {
+			media := sortedMedia(prefix.Media)
 			delta.addDrop(hash, media, true)
 		}
 	}
@@ -367,4 +403,37 @@ func sameParent(left, right *PrefixHash) bool {
 		return left == nil && right == nil
 	}
 	return *left == *right
+}
+
+// proposedParent 用值类型记录 batch 内已提议的 parent，避免每个 Hash 都
+// clonePrefixHash 出一个临时 *PrefixHash。hasParent=false 表示根块。
+type proposedParent struct {
+	parent    PrefixHash
+	hasParent bool
+}
+
+// sameParentScalar 比较 WorkerPrefix 中已有的 *PrefixHash（可能为 nil）与标量 parent。
+func sameParentScalar(existing *PrefixHash, newHash PrefixHash, newHasParent bool) bool {
+	if existing == nil {
+		return !newHasParent
+	}
+	return newHasParent && *existing == newHash
+}
+
+// sameParentValue 比较两个 proposedParent 值是否表示同一个 parent。
+func sameParentValue(a, b proposedParent) bool {
+	if a.hasParent != b.hasParent {
+		return false
+	}
+	return !a.hasParent || a.parent == b.parent
+}
+
+// clonePrefixHashScalar 从标量 parent 构造 *PrefixHash；hasParent=false 时返回 nil。
+// 仅在错误路径（ParentConflictError）使用，不影响热路径。
+func clonePrefixHashScalar(hash PrefixHash, hasParent bool) *PrefixHash {
+	if !hasParent {
+		return nil
+	}
+	h := hash
+	return &h
 }

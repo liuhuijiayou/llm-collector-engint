@@ -159,6 +159,10 @@ func TestQueryTouchOnlyOnHit(t *testing.T) {
 
 // TestLRUEvictionKeepsWorkerEntry 确认淘汰只清空 hash 存储：WorkerState 仍
 // 留在索引中，后续事件可以正常重建，与 ClearRank 语义一致。
+//
+// LRU 活跃信号仅由 RPC 查询 (MatchPrefix 命中) 更新；写入/Clear 路径不刷新
+// lastAccess。因此本测试通过 MatchPrefix 命中 hot 的 hash 来保护它，stale
+// 因从未被查询而排在淘汰队列最前。
 func TestLRUEvictionKeepsWorkerEntry(t *testing.T) {
 	cache := NewCache()
 	base := time.Unix(1_000_000, 0)
@@ -166,6 +170,12 @@ func TestLRUEvictionKeepsWorkerEntry(t *testing.T) {
 	hot := WorkerKey{PodIP: "engine-hot", RankID: 0}
 	applyStored(t, cache, stale, base, nil, 1, 2)
 	applyStored(t, cache, hot, base.Add(time.Hour), nil, 101, 102)
+
+	// 通过查询接口命中 hot：只有它的 lastAccess 被刷新为真实当前时间
+	// （远晚于 base）；stale 未命中，只是被扫了一眼，不算访问。
+	if result := cache.MatchPrefix(testModelName, []PrefixHash{101}); len(result.Matches) != 1 {
+		t.Fatalf("MatchPrefix=%+v, want one match on hot", result)
+	}
 
 	// total=4 > x=3，a=1 → 目标 2。清掉 stale(2) 后剩 2 ≤ 2，停止。
 	stats := lruCheck(cache, 3, 1)
@@ -193,6 +203,10 @@ func TestLRUEvictionKeepsWorkerEntry(t *testing.T) {
 
 // TestLRUEvictionNeverAccessedWorkerFirst 确认进程启动以来从未被访问的
 // Worker（lastAccess 为零值，例如恢复回填后尚无读写）排在淘汰队列最前。
+//
+// LRU 活跃信号仅由 RPC 查询 (MatchPrefix 命中) 更新；写入路径不刷新 lastAccess。
+// 因此本测试通过 MatchPrefix 命中 active 的 hash 来给它一个非零 lastAccess，
+// restored 从未被查询，lastAccess 保持零值，排在淘汰队列最前。
 func TestLRUEvictionNeverAccessedWorkerFirst(t *testing.T) {
 	cache := NewCache()
 	base := time.Unix(1_000_000, 0)
@@ -210,9 +224,12 @@ func TestLRUEvictionNeverAccessedWorkerFirst(t *testing.T) {
 
 	applyStored(t, cache, active, base, nil, 101, 102)
 
-	if !state.lastAccess().IsZero() {
-		t.Fatal("restored worker should have zero lastAccess")
+	// 通过查询接口命中 active：它的 lastAccess 被刷新为真实当前时间
+	// （远晚于零值）；restored 未命中，lastAccess 保持零值，排在淘汰队列最前。
+	if result := cache.MatchPrefix(testModelName, []PrefixHash{101}); len(result.Matches) != 1 {
+		t.Fatalf("MatchPrefix=%+v, want one match on active", result)
 	}
+
 	// total=4 > x=3，a=1 → 目标 2。零值 lastAccess 的 restored 排在最前，
 	// 清掉它(2) 后剩 2 ≤ 2，停止。
 	stats := lruCheck(cache, 3, 1)
