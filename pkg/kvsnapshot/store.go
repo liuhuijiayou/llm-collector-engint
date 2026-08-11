@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
@@ -19,18 +20,14 @@ import (
 
 const (
 	manifestVersion      uint32 = 1
+	pointerVersion       uint32 = 1
 	defaultChunkSize            = 1024 * 1024
-	defaultGenerationTTL        = 7 * 24 * time.Hour
+	defaultGenerationTTL        = 24 * time.Hour
 )
 
 const publishScript = `
 local current = redis.call("GET", KEYS[1]) or ""
 if current ~= ARGV[1] then return 0 end
-if current ~= "" then
-  redis.call("SET", KEYS[2], current)
-else
-  redis.call("DEL", KEYS[2])
-end
 redis.call("SET", KEYS[1], ARGV[2])
 return 1
 `
@@ -56,6 +53,8 @@ type Store struct {
 	chunkSize     int
 	generationTTL time.Duration
 	now           func() time.Time
+	gcMu          sync.Mutex
+	pendingGC     map[string]int
 }
 
 type RecoverySource string
@@ -84,6 +83,15 @@ type manifest struct {
 	SHA256          string
 }
 
+// generationPointer keeps both recovery candidates in one Redis value. A
+// single-key CAS is safe on sharded Redis proxies without relying on
+// cross-shard Lua semantics.
+type generationPointer struct {
+	Version  uint32
+	Active   string
+	Previous string
+}
+
 func New(commands Commands, cfg Config) (*Store, error) {
 	if commands == nil {
 		return nil, errors.New("kvsnapshot: commands is required")
@@ -100,6 +108,7 @@ func New(commands Commands, cfg Config) (*Store, error) {
 		chunkSize:     cfg.ChunkSize,
 		generationTTL: cfg.GenerationTTL,
 		now:           time.Now,
+		pendingGC:     make(map[string]int),
 	}, nil
 }
 
@@ -129,6 +138,17 @@ func (s *Store) Save(ctx context.Context, cache *kvcache.Cache) error {
 	if chunkCount == 0 {
 		chunkCount = 1
 	}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		if err := s.deleteGenerationKeys(generation, chunkCount); err != nil {
+			s.rememberGenerationForGC(generation, chunkCount)
+			slog.Warn("delete unpublished KV snapshot generation",
+				"generation", generation, "err", err)
+		}
+	}()
 	for index := 0; index < chunkCount; index++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -164,31 +184,36 @@ func (s *Store) Save(ctx context.Context, cache *kvcache.Cache) error {
 		return fmt.Errorf("kvsnapshot: write manifest: %w", err)
 	}
 
-	oldActive, err := s.optionalString(s.activeKey())
+	oldPointer, expectedPointer, legacyPointer, err := s.pointerForPublish()
 	if err != nil {
 		return err
 	}
-	oldPrevious, err := s.optionalString(s.previousKey())
+	newPointer, err := msgpack.Marshal(generationPointer{
+		Version: pointerVersion, Active: generation, Previous: oldPointer.Active,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("kvsnapshot: encode generation pointer: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	published, err := s.commands.Eval(publishScript,
-		[]string{s.activeKey(), s.previousKey()}, oldActive, generation).Int64()
+	publishResult, err := s.commands.Eval(publishScript,
+		[]string{s.pointerKey()}, expectedPointer, newPointer).Int64()
 	if err != nil {
 		return fmt.Errorf("kvsnapshot: atomically activate generation: %w", err)
 	}
-	if published != 1 {
-		if err := s.deleteGeneration(generation); err != nil {
-			slog.Warn("delete unpublished KV snapshot generation", "generation", generation, "err", err)
-		}
+	if publishResult != 1 {
 		return ErrSnapshotPublishConflict
 	}
-	if oldPrevious != "" && oldPrevious != oldActive && oldPrevious != generation {
-		if err := s.deleteGeneration(oldPrevious); err != nil {
-			slog.Warn("delete old KV snapshot generation", "generation", oldPrevious, "err", err)
+	published = true
+	s.retryPendingGC()
+	if legacyPointer {
+		s.deleteLegacyPointers()
+	}
+	if oldPointer.Previous != "" && oldPointer.Previous != oldPointer.Active && oldPointer.Previous != generation {
+		if err := s.deleteGeneration(oldPointer.Previous); err != nil {
+			s.rememberGenerationForGC(oldPointer.Previous, 0)
+			slog.Warn("delete old KV snapshot generation", "generation", oldPointer.Previous, "err", err)
 		}
 	}
 	models, nodes, placements := snapshotSize(snapshot)
@@ -255,14 +280,7 @@ func (s *Store) load(ctx context.Context, cache *kvcache.Cache) (RecoverySource,
 	if err := ctx.Err(); err != nil {
 		return RecoverySourceEmpty, "", err
 	}
-	active, err := s.optionalString(s.activeKey())
-	if err != nil {
-		return RecoverySourceEmpty, "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return RecoverySourceEmpty, "", err
-	}
-	previous, err := s.optionalString(s.previousKey())
+	pointer, _, _, err := s.pointerForPublish()
 	if err != nil {
 		return RecoverySourceEmpty, "", err
 	}
@@ -271,8 +289,8 @@ func (s *Store) load(ctx context.Context, cache *kvcache.Cache) (RecoverySource,
 		source     RecoverySource
 		generation string
 	}{
-		{source: RecoverySourceActive, generation: active},
-		{source: RecoverySourcePrevious, generation: previous},
+		{source: RecoverySourceActive, generation: pointer.Active},
+		{source: RecoverySourcePrevious, generation: pointer.Previous},
 	}
 	for _, candidate := range candidates {
 		generation := candidate.generation
@@ -295,7 +313,7 @@ func (s *Store) load(ctx context.Context, cache *kvcache.Cache) (RecoverySource,
 		}
 		return candidate.source, generation, nil
 	}
-	if active == "" && previous == "" {
+	if pointer.Active == "" && pointer.Previous == "" {
 		return RecoverySourceEmpty, "", nil
 	}
 	return RecoverySourceEmpty, "", fmt.Errorf("kvsnapshot: no usable generation: %w", lastErr)
@@ -313,10 +331,8 @@ func (s *Store) loadGeneration(ctx context.Context, generation string) (kvcache.
 	if err := msgpack.Unmarshal(rawManifest, &metadata); err != nil {
 		return kvcache.FullSnapshot{}, fmt.Errorf("decode manifest: %w", err)
 	}
-	if metadata.Version != manifestVersion || metadata.Generation != generation ||
-		metadata.ChunkCount <= 0 || metadata.ChunkCount > 1_000_000 ||
-		metadata.PayloadBytes < 0 || metadata.PayloadBytes > 1<<40 {
-		return kvcache.FullSnapshot{}, fmt.Errorf("invalid manifest metadata")
+	if err := validateManifest(metadata, generation); err != nil {
+		return kvcache.FullSnapshot{}, err
 	}
 	payload := make([]byte, 0, metadata.PayloadBytes)
 	for index := 0; index < metadata.ChunkCount; index++ {
@@ -355,12 +371,114 @@ func (s *Store) deleteGeneration(generation string) error {
 	if err := msgpack.Unmarshal(rawManifest, &metadata); err != nil {
 		return err
 	}
-	keys := make([]string, 0, metadata.ChunkCount+1)
-	keys = append(keys, s.manifestKey(generation))
-	for index := 0; index < metadata.ChunkCount; index++ {
-		keys = append(keys, s.chunkKey(generation, index))
+	if err := validateManifest(metadata, generation); err != nil {
+		return err
 	}
-	return s.commands.Del(keys...).Err()
+	return s.deleteGenerationKeys(generation, metadata.ChunkCount)
+}
+
+func validateManifest(metadata manifest, generation string) error {
+	if metadata.Version != manifestVersion || metadata.Generation != generation ||
+		metadata.ChunkCount <= 0 || metadata.ChunkCount > 1_000_000 ||
+		metadata.PayloadBytes < 0 || metadata.PayloadBytes > 1<<40 {
+		return errors.New("invalid manifest metadata")
+	}
+	return nil
+}
+
+// deleteGenerationKeys deliberately issues one DEL per key. Snapshot chunks
+// may live on different proxy shards, so a multi-key DEL is not portable.
+func (s *Store) deleteGenerationKeys(generation string, chunkCount int) error {
+	var errs []error
+	for index := 0; index < chunkCount; index++ {
+		key := s.chunkKey(generation, index)
+		if err := s.commands.Del(key).Err(); err != nil {
+			errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+		}
+	}
+	if len(errs) != 0 {
+		// Keep the manifest until every chunk is gone: it is the retry plan for
+		// generations whose chunk count is no longer held in memory.
+		return errors.Join(errs...)
+	}
+	key := s.manifestKey(generation)
+	if err := s.commands.Del(key).Err(); err != nil {
+		errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) rememberGenerationForGC(generation string, chunkCount int) {
+	s.gcMu.Lock()
+	if existing, ok := s.pendingGC[generation]; !ok || existing == 0 {
+		s.pendingGC[generation] = chunkCount
+	}
+	s.gcMu.Unlock()
+}
+
+// retryPendingGC gives transient delete failures another chance after a later
+// snapshot has published successfully. The generation TTL remains the final
+// safety net across process restarts.
+func (s *Store) retryPendingGC() {
+	s.gcMu.Lock()
+	pending := make(map[string]int, len(s.pendingGC))
+	for generation, chunkCount := range s.pendingGC {
+		pending[generation] = chunkCount
+	}
+	s.gcMu.Unlock()
+
+	for generation, chunkCount := range pending {
+		var err error
+		if chunkCount > 0 {
+			err = s.deleteGenerationKeys(generation, chunkCount)
+		} else {
+			err = s.deleteGeneration(generation)
+		}
+		if err != nil {
+			slog.Warn("retry KV snapshot generation cleanup", "generation", generation, "err", err)
+			continue
+		}
+		s.gcMu.Lock()
+		delete(s.pendingGC, generation)
+		s.gcMu.Unlock()
+	}
+}
+
+// pointerForPublish reads the canonical single-key pointer. If it does not
+// exist, it falls back to the legacy active/previous keys so existing
+// deployments can migrate on their first successful save.
+func (s *Store) pointerForPublish() (generationPointer, string, bool, error) {
+	raw, err := s.commands.Get(s.pointerKey()).Bytes()
+	if err == nil {
+		var pointer generationPointer
+		if err := msgpack.Unmarshal(raw, &pointer); err != nil {
+			return generationPointer{}, "", false, fmt.Errorf("kvsnapshot: decode generation pointer: %w", err)
+		}
+		if pointer.Version != pointerVersion {
+			return generationPointer{}, "", false, fmt.Errorf("kvsnapshot: unsupported pointer version %d", pointer.Version)
+		}
+		return pointer, string(raw), false, nil
+	}
+	if !errors.Is(err, redis.Nil) {
+		return generationPointer{}, "", false, fmt.Errorf("kvsnapshot: read %s: %w", s.pointerKey(), err)
+	}
+	active, err := s.optionalString(s.legacyActiveKey())
+	if err != nil {
+		return generationPointer{}, "", false, err
+	}
+	previous, err := s.optionalString(s.legacyPreviousKey())
+	if err != nil {
+		return generationPointer{}, "", false, err
+	}
+	return generationPointer{Version: pointerVersion, Active: active, Previous: previous}, "", active != "" || previous != "", nil
+}
+
+func (s *Store) deleteLegacyPointers() {
+	for _, key := range []string{s.legacyActiveKey(), s.legacyPreviousKey()} {
+		if err := s.commands.Del(key).Err(); err != nil {
+			slog.Warn("delete legacy KV snapshot pointer", "key", key, "err", err)
+		}
+	}
 }
 
 func (s *Store) optionalString(key string) (string, error) {
@@ -382,8 +500,9 @@ func newGeneration(now time.Time) (string, error) {
 	return fmt.Sprintf("%d-%x", now.UnixNano(), suffix[:]), nil
 }
 
-func (s *Store) activeKey() string   { return s.prefix + "active" }
-func (s *Store) previousKey() string { return s.prefix + "previous" }
+func (s *Store) pointerKey() string        { return s.prefix + "pointer" }
+func (s *Store) legacyActiveKey() string   { return s.prefix + "active" }
+func (s *Store) legacyPreviousKey() string { return s.prefix + "previous" }
 func (s *Store) manifestKey(generation string) string {
 	return s.prefix + "gen:" + generation + ":manifest"
 }

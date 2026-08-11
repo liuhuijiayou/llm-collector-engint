@@ -3,7 +3,7 @@
 ## 1. 定位
 
 Lucario 的在线状态以内存 PrefixHash 索引为准。Kafka KV Event 直接修改内存；
-Redis 不在事件提交链路中，只保存每 30 秒一次的 best-effort 完整 checkpoint。
+Redis 不在事件提交链路中，只保存每 10 分钟一次的 best-effort 完整 checkpoint。
 
 系统优先保证 Kafka 消费吞吐和在线查询延迟，明确接受重启后恢复到最近快照：
 
@@ -68,7 +68,7 @@ Kafka 在内存应用后、后台 offset commit 前重放的消息依赖 Store/R
 
 ## 5. 周期性 Full Snapshot
 
-`pkg/kvsnapshot` 默认每 30 秒执行：
+`pkg/kvsnapshot` 默认每 10 分钟执行：
 
 ```text
 ExportFullSnapshot
@@ -76,15 +76,17 @@ ExportFullSnapshot
 → 按 1 MiB 分块
 → 写全部 chunk
 → 写 manifest（大小、chunk 数、SHA-256）
-→ Redis Lua CAS 原子更新 previous + active generation
+→ Redis 单 Key Lua CAS 原子更新 pointer 中的 previous + active generation
 → 删除最旧 generation
 ```
 
-上一轮未完成时跳过本轮。稳定状态只保留 active 与 previous 两代。优雅退出时
+上一轮未完成时跳过本轮。`pointer` 是一个 MsgPack String，同时保存 active 与
+previous，避免分片 Redis 上的跨 Key Lua。稳定状态只保留这两代。优雅退出时
 使用 2 秒超时额外尝试一次；失败不阻止退出。
 
-chunk 与 manifest 默认带 7 天 generation TTL，用于回收失败写入和发布冲突产生的
-孤儿数据；active 在保存期间被其他 writer 更新时，本次 CAS 失败且不会覆盖新指针。
+发布前任一步骤失败都会立即按单 Key 清理本次 generation；临时删除失败会在后续
+成功发布后重试。chunk 与 manifest 默认仍带 24 小时 generation TTL，作为进程重启后
+的最终兜底。active 在保存期间被其他 writer 更新时，本次 CAS 失败且不会覆盖新指针。
 
 不同模型允许有轻微快照时间差；每个模型自身在读锁内导出一致节点视图。
 

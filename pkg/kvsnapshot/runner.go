@@ -37,7 +37,7 @@ func NewRunner(store *Store, cache *kvcache.Cache, interval time.Duration) (*Run
 		return nil, errors.New("kvsnapshot: store and cache are required")
 	}
 	if interval <= 0 {
-		interval = 30 * time.Second
+		interval = 10 * time.Minute
 	}
 	return &Runner{store: store, cache: cache, interval: interval}, nil
 }

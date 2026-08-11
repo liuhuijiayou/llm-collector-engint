@@ -308,7 +308,7 @@
               <tr><td>B · Decode</td><td><code>pkg/kvevent</code></td><td>从 Payload 解码 SGLang 原生 <code>KVEventBatch</code>。</td></tr>
               <tr><td>C · Cursor</td><td><code>pkg/cursor</code></td><td>按 instance/rank 判断连续性、重复、gap、stale 与 clear barrier。</td></tr>
               <tr><td>D · Memory</td><td><code>pkg/kvcache</code></td><td>原子维护 PrefixHash 节点和 worker 反向索引；查询算法暂时置空。</td></tr>
-              <tr><td>E · Snapshot</td><td><code>pkg/kvsnapshot</code></td><td>每 30 秒异步写入一代完整 Redis checkpoint，保留 active/previous 两代。</td></tr>
+              <tr><td>E · Snapshot</td><td><code>pkg/kvsnapshot</code></td><td>每 10 分钟异步写入一代完整 Redis checkpoint，保留 active/previous 两代。</td></tr>
               <tr><td>F · Recovery</td><td><code>pkg/kvrecover</code></td><td>启动恢复 snapshot/cursor，并在 Kafka 追平后打开 ready gate。</td></tr>
             </tbody>
           </table>
@@ -419,8 +419,8 @@
               <tr><td><code>kafka_partition_count</code></td><td>可省略</td><td>旧 catch-up 配置兼容字段，当前不使用。</td></tr>
               <tr><td><code>redis_sink_enabled</code></td><td>开启</td><td>周期完整 snapshot 写入开关。</td></tr>
               <tr><td><code>recovery_enabled</code></td><td>开启</td><td>Layer F snapshot 恢复。</td></tr>
-              <tr><td><code>redis_snapshot_interval_seconds</code></td><td>30 秒</td><td>完整快照周期。</td></tr>
-              <tr><td><code>redis_snapshot_generation_ttl_seconds</code></td><td>7 天</td><td>失败或孤儿 generation 的兜底回收周期。</td></tr>
+              <tr><td><code>redis_snapshot_interval_seconds</code></td><td>10 分钟</td><td>完整快照周期。</td></tr>
+              <tr><td><code>redis_snapshot_generation_ttl_seconds</code></td><td>24 小时</td><td>失败或孤儿 generation 的兜底回收周期。</td></tr>
               <tr><td><code>recovery_timeout_seconds</code></td><td>5 秒</td><td>近似恢复启动预算；超时后空 Cache 启动。</td></tr>
             </tbody>
           </table>

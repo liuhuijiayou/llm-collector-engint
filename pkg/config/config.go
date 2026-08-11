@@ -200,14 +200,14 @@ func (c Runtime) RedisCursorTTL() time.Duration {
 
 func (c Runtime) RedisSnapshotInterval() time.Duration {
 	if c.RedisSnapshotIntervalSeconds <= 0 {
-		return 30 * time.Second
+		return 10 * time.Minute
 	}
 	return time.Duration(c.RedisSnapshotIntervalSeconds) * time.Second
 }
 
 func (c Runtime) RedisSnapshotGenerationTTL() time.Duration {
 	if c.RedisSnapshotGenerationTTLSeconds <= 0 {
-		return 7 * 24 * time.Hour
+		return 24 * time.Hour
 	}
 	return time.Duration(c.RedisSnapshotGenerationTTLSeconds) * time.Second
 }

@@ -291,14 +291,13 @@ func run() error {
 
 	// 获得 lease 后、Kafka consumer 启动前加载最近一次完整 checkpoint。快照是
 	// best-effort；缺失或 Redis 暂时不可用时允许从空 Cache 启动。
-	// KV Cache 的 Redis 缓存当前关闭：内存索引只靠 Kafka 重放建立。
-	// snapshotRunner, err = setupKVSnapshot(startupCtx, cfg, redisClient, kvService)
-	// if err != nil {
-	// 	return fmt.Errorf("recover kv snapshot: %w", err)
-	// }
-	// if snapshotRunner != nil {
-	// 	go snapshotRunner.Run(ctx)
-	// }
+	snapshotRunner, err = setupKVSnapshot(startupCtx, cfg, redisClient, kvService)
+	if err != nil {
+		return fmt.Errorf("recover kv snapshot: %w", err)
+	}
+	if snapshotRunner != nil {
+		go snapshotRunner.Run(ctx)
+	}
 	if err := startupCtx.Err(); err != nil {
 		return fmt.Errorf("service startup: %w", err)
 	}

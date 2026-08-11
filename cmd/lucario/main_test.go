@@ -17,6 +17,35 @@ func TestHTTPServerTimeouts(t *testing.T) {
 	}
 }
 
+func TestResolveCommand(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		command  string
+		wantArgs []string
+		wantErr  string
+	}{
+		{name: "legacy startup defaults to server", command: "server"},
+		{name: "explicit server", args: []string{"server"}, command: "server"},
+		{name: "cleanup arguments", args: []string{"cleanup", "--force"}, command: "cleanup", wantArgs: []string{"--force"}},
+		{name: "unknown command", args: []string{"invalid"}, wantErr: "unknown command: invalid"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			command, args, err := resolveCommand(test.args)
+			if test.wantErr != "" {
+				if err == nil || err.Error() != test.wantErr {
+					t.Fatalf("resolveCommand(%q) error = %v, want %q", test.args, err, test.wantErr)
+				}
+				return
+			}
+			if err != nil || command != test.command || strings.Join(args, " ") != strings.Join(test.wantArgs, " ") {
+				t.Fatalf("resolveCommand(%q) = %q, %q, %v", test.args, command, args, err)
+			}
+		})
+	}
+}
+
 func TestWaitForServing(t *testing.T) {
 	if kessDone, err := waitForServing(context.Background(), func() bool { return false }, make(chan error), make(chan error), make(chan error)); err != nil || kessDone {
 		t.Fatalf("registered KESS serving = %v, %v", kessDone, err)
