@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,10 +19,9 @@ const (
 	defaultActorIdleTimeout   = 5 * time.Minute
 )
 
-var errActorManagerClosed = errors.New("consumer: instance actor manager is closed")
+var errActorManagerClosed = errors.New("consumer: event actor manager is closed")
 
-// actorConfig keeps the asynchronous KV execution policy explicit and makes
-// retry/lifecycle behavior independently testable.
+// actorConfig keeps retry and lifecycle policy explicit and independently testable.
 type actorConfig struct {
 	queueCapacity int
 	maxAttempts   int
@@ -64,23 +65,41 @@ type actorCommand struct {
 	stop  bool
 }
 
-// instanceActor serializes every KV message belonging to one InstanceName.
-// AttnDPRanks under the same instance deliberately share the same mailbox.
-type instanceActor struct {
-	name      string
-	manager   *instanceActorManager
+type actorKey struct {
+	eventType  string
+	routingKey string
+}
+
+func kvActorKey(instanceName string) actorKey {
+	return actorKey{eventType: events.TypeKV, routingKey: instanceName}
+}
+
+func engineMetricsActorKey(clusterName, podUID string, shards uint32) actorKey {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(clusterName))
+	_, _ = hasher.Write([]byte{0})
+	_, _ = hasher.Write([]byte(podUID))
+	return actorKey{
+		eventType:  events.TypeEngineMetrics,
+		routingKey: strconv.FormatUint(uint64(hasher.Sum32()%shards), 10),
+	}
+}
+
+// eventActor serializes events with the same actor key.
+type eventActor struct {
+	key       actorKey
+	manager   *eventActorManager
 	commands  chan actorCommand
 	sendMu    sync.Mutex
 	accepting bool
 }
 
-// instanceActorManager transfers KV ownership from the Kafka callback to a
-// bounded per-instance mailbox. Once Submit succeeds the callback may return
-// and Kafka may mark the record before the actor applies it; this is an
-// intentional best-effort delivery boundary.
-type instanceActorManager struct {
+// eventActorManager transfers event ownership from the Kafka callback to a
+// bounded mailbox. Once Submit succeeds, Kafka may mark the record before the
+// actor handles it; this is an intentional best-effort delivery boundary.
+type eventActorManager struct {
 	mu        sync.Mutex
-	actors    map[string]*instanceActor
+	actors    map[actorKey]*eventActor
 	accepting bool
 	config    actorConfig
 	handle    func(preparedEvent) events.Result
@@ -93,9 +112,9 @@ type instanceActorManager struct {
 	wg            sync.WaitGroup
 }
 
-func newInstanceActorManager(config actorConfig, handle func(preparedEvent) events.Result, isLeader func() bool) *instanceActorManager {
-	return &instanceActorManager{
-		actors:        make(map[string]*instanceActor),
+func newEventActorManager(config actorConfig, handle func(preparedEvent) events.Result, isLeader func() bool) *eventActorManager {
+	return &eventActorManager{
+		actors:        make(map[actorKey]*eventActor),
 		accepting:     true,
 		config:        config.withDefaults(),
 		handle:        handle,
@@ -105,28 +124,28 @@ func newInstanceActorManager(config actorConfig, handle func(preparedEvent) even
 	}
 }
 
-func (m *instanceActorManager) Submit(event preparedEvent) error {
-	if event.instanceName == "" {
-		return fmt.Errorf("consumer: KV event has no instance actor key")
+func (m *eventActorManager) Submit(event preparedEvent) error {
+	if event.actorKey.eventType == "" || event.actorKey.routingKey == "" {
+		return fmt.Errorf("consumer: event has no actor key")
 	}
 
 	// Lock coupling prevents an idle actor from retiring between lookup and
 	// mailbox send. sendMu is held only for this actor, so a full hot mailbox
-	// does not block submissions to unrelated instances.
+	// does not block concurrent submissions to unrelated keys.
 	m.mu.Lock()
 	if !m.accepting {
 		m.mu.Unlock()
 		return errActorManagerClosed
 	}
-	actor := m.actors[event.instanceName]
+	actor := m.actors[event.actorKey]
 	if actor == nil {
-		actor = &instanceActor{
-			name:      event.instanceName,
+		actor = &eventActor{
+			key:       event.actorKey,
 			manager:   m,
 			commands:  make(chan actorCommand, m.config.queueCapacity),
 			accepting: true,
 		}
-		m.actors[event.instanceName] = actor
+		m.actors[event.actorKey] = actor
 		m.wg.Add(1)
 		go actor.run()
 	}
@@ -144,7 +163,7 @@ func (m *instanceActorManager) Submit(event preparedEvent) error {
 	}
 }
 
-func (a *instanceActor) run() {
+func (a *eventActor) run() {
 	defer a.manager.wg.Done()
 	timer := time.NewTimer(a.manager.config.idleTimeout)
 	defer timer.Stop()
@@ -168,12 +187,12 @@ func (a *instanceActor) run() {
 	}
 }
 
-func (a *instanceActor) process(event preparedEvent) {
+func (a *eventActor) process(event preparedEvent) {
 	delay := a.manager.config.retryInitial
 	for attempt := 1; attempt <= a.manager.config.maxAttempts; attempt++ {
 		if a.manager.isLeader != nil && !a.manager.isLeader() {
-			slog.Warn("drop queued KV event after leader lease loss",
-				"instance", a.name, "attempt", attempt)
+			slog.Warn("drop queued event after leader lease loss",
+				"event_type", event.actorKey.eventType, "actor_key", a.key.routingKey, "attempt", attempt)
 			return
 		}
 
@@ -182,22 +201,22 @@ func (a *instanceActor) process(event preparedEvent) {
 		case events.Ack:
 			return
 		case events.Drop:
-			slog.Error("drop queued KV event",
-				"instance", a.name, "error", result.Err)
+			slog.Error("drop queued event",
+				"event_type", event.actorKey.eventType, "actor_key", a.key.routingKey, "error", result.Err)
 			return
 		case events.Retry:
-			// Retry below unless the configured attempt budget is exhausted.
+			// Handled below according to this event's retry policy.
 		default:
 			result.Err = fmt.Errorf("invalid Kafka event disposition %d", result.Disposition)
 		}
 
 		if attempt == a.manager.config.maxAttempts {
-			slog.Error("drop queued KV event after retry budget exhausted",
-				"instance", a.name, "attempts", attempt, "error", result.Err)
+			slog.Error("drop queued event after retry budget exhausted",
+				"event_type", event.actorKey.eventType, "actor_key", a.key.routingKey, "attempts", attempt, "error", result.Err)
 			return
 		}
-		slog.Warn("retry queued KV event",
-			"instance", a.name, "error", result.Err,
+		slog.Warn("retry queued event",
+			"event_type", event.actorKey.eventType, "actor_key", a.key.routingKey, "error", result.Err,
 			"attempt", attempt, "retry_after", delay)
 		if !a.wait(delay) {
 			return
@@ -206,7 +225,7 @@ func (a *instanceActor) process(event preparedEvent) {
 	}
 }
 
-func (a *instanceActor) wait(delay time.Duration) bool {
+func (a *eventActor) wait(delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -217,21 +236,21 @@ func (a *instanceActor) wait(delay time.Duration) bool {
 	}
 }
 
-func (m *instanceActorManager) retire(actor *instanceActor) bool {
+func (m *eventActorManager) retire(actor *eventActor) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	actor.sendMu.Lock()
 	defer actor.sendMu.Unlock()
 
-	if !m.accepting || m.actors[actor.name] != actor || len(actor.commands) != 0 {
+	if !m.accepting || m.actors[actor.key] != actor || len(actor.commands) != 0 {
 		return false
 	}
 	actor.accepting = false
-	delete(m.actors, actor.name)
+	delete(m.actors, actor.key)
 	return true
 }
 
-func (m *instanceActorManager) Close(ctx context.Context) error {
+func (m *eventActorManager) Close(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.accepting {
 		m.mu.Unlock()
@@ -239,7 +258,7 @@ func (m *instanceActorManager) Close(ctx context.Context) error {
 	}
 	m.accepting = false
 	m.stopSubmit.Do(func() { close(m.submitStopped) })
-	actors := make([]*instanceActor, 0, len(m.actors))
+	actors := make([]*eventActor, 0, len(m.actors))
 	for _, actor := range m.actors {
 		actor.sendMu.Lock()
 		actor.accepting = false

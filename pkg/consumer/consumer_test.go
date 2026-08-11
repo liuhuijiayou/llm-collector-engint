@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/consumer/events"
-	"git.corp.kuaishou.com/cloud/containercloud/lucario/pkg/kvcache"
 	fwkafka "git.corp.kuaishou.com/infra/infra-framework-go.git/kafka"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -32,7 +31,7 @@ func mustEncodeValue(t *testing.T, value any) []byte {
 }
 
 func testConsumer(inner fwkafka.KsKafkaConsumer) *Consumer {
-	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
+	return &Consumer{consumer: inner, started: make(chan struct{}), done: make(chan struct{})}
 }
 
 func TestConsumerParameterUsesAutomaticCommit(t *testing.T) {
@@ -88,7 +87,7 @@ func TestAutoClaimReturnsNormallyForCommittableEvent(t *testing.T) {
 }
 
 func TestPrepareDropsInvalidEvents(t *testing.T) {
-	c := &Consumer{stop: make(chan struct{})}
+	c := &Consumer{}
 	for name, value := range map[string][]byte{
 		"malformed msgpack": {0xc1},
 		"flat kv message": mustEncodeValue(t, events.KafkaKVEventMessage{
@@ -126,7 +125,6 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 	leader := false
 	var got []bool
 	c := &Consumer{
-		stop:     make(chan struct{}),
 		isLeader: func() bool { return leader },
 		handleKV: func(_ events.KafkaKVEventMessage, isLeader bool) events.Result {
 			got = append(got, isLeader)
@@ -141,8 +139,8 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 	metrics := c.prepare(mustEncodeMetrics(t, events.KafkaEngineMetricsEventMessage{
 		ClusterName: "cluster-a", PodUID: "uid-a", ObservedAt: "2026-08-03T00:00:00Z",
 	}))
-	if kv.typeName != events.TypeKV || metrics.typeName != events.TypeEngineMetrics {
-		t.Fatalf("routes = %q, %q", kv.typeName, metrics.typeName)
+	if kv.actorKey.eventType != events.TypeKV || metrics.actorKey.eventType != events.TypeEngineMetrics {
+		t.Fatalf("routes = %q, %q", kv.actorKey.eventType, metrics.actorKey.eventType)
 	}
 	leader = true
 	kv.handle()
@@ -154,11 +152,11 @@ func TestPreparedEventReadsLeaderWhenHandled(t *testing.T) {
 }
 
 func TestPrepareRoutesEmptyTopicToKV(t *testing.T) {
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return false },
+	c := &Consumer{isLeader: func() bool { return false },
 		handleKV: func(events.KafkaKVEventMessage, bool) events.Result { return events.Result{Disposition: events.Ack} }}
 	p := c.prepare(mustEncodeKV(t, events.KafkaKVEventMessage{InstanceName: "engine-1", Payload: []byte("batch")}))
-	if p.dropErr != nil || p.typeName != events.TypeKV {
-		t.Fatalf("prepare = %q, %v", p.typeName, p.dropErr)
+	if p.dropErr != nil || p.actorKey.eventType != events.TypeKV {
+		t.Fatalf("prepare = %q, %v", p.actorKey.eventType, p.dropErr)
 	}
 }
 
@@ -166,7 +164,6 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	var gotKV events.KafkaKVEventMessage
 	var gotMetrics events.KafkaEngineMetricsEventMessage
 	c := &Consumer{
-		stop:     make(chan struct{}),
 		isLeader: func() bool { return true },
 		handleKV: func(msg events.KafkaKVEventMessage, _ bool) events.Result {
 			gotKV = msg
@@ -195,11 +192,11 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 			"metrics":      map[string]any{},
 		},
 	}))
-	if kv.dropErr != nil || kv.typeName != events.TypeKV {
-		t.Fatalf("typed kv prepare = %q, %v", kv.typeName, kv.dropErr)
+	if kv.dropErr != nil || kv.actorKey.eventType != events.TypeKV {
+		t.Fatalf("typed kv prepare = %q, %v", kv.actorKey.eventType, kv.dropErr)
 	}
-	if metrics.dropErr != nil || metrics.typeName != events.TypeEngineMetrics {
-		t.Fatalf("typed metrics prepare = %q, %v", metrics.typeName, metrics.dropErr)
+	if metrics.dropErr != nil || metrics.actorKey.eventType != events.TypeEngineMetrics {
+		t.Fatalf("typed metrics prepare = %q, %v", metrics.actorKey.eventType, metrics.dropErr)
 	}
 	kv.handle()
 	if gotKV.InstanceName != "v2.Y2x1c3Rlci1h.dWlkLWE" {
@@ -208,116 +205,6 @@ func TestPrepareRoutesCollectorTypedEnvelopes(t *testing.T) {
 	metrics.handle()
 	if gotMetrics.ClusterName != "cluster-a" || gotMetrics.PodUID != "uid-a" || gotMetrics.Metrics == nil {
 		t.Fatalf("decoded metrics = %+v", gotMetrics)
-	}
-}
-
-func TestDispatchPreparedRetriesThenAcks(t *testing.T) {
-	attempts := 0
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return true }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		attempts++
-		if attempts < 3 {
-			return events.Result{Disposition: events.Retry, Err: errors.New("transient")}
-		}
-		return events.Result{Disposition: events.Ack}
-	}}
-	if _, err := c.dispatchPrepared(p); err != nil {
-		t.Fatalf("dispatchPrepared after retries = %v", err)
-	}
-	if attempts != 3 {
-		t.Fatalf("handler attempts = %d, want 3", attempts)
-	}
-}
-
-func TestDispatchPreparedRetriesHandlerPanicWithoutCommitting(t *testing.T) {
-	attempts := 0
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return true }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		attempts++
-		if attempts == 1 {
-			panic("temporary handler failure")
-		}
-		return events.Result{Disposition: events.Ack}
-	}}
-	shouldMark, err := c.dispatchPrepared(p)
-	if err != nil || !shouldMark {
-		t.Fatalf("dispatchPrepared after panic: shouldMark=%v err=%v", shouldMark, err)
-	}
-	if attempts != 2 {
-		t.Fatalf("handler attempts=%d, want 2", attempts)
-	}
-}
-
-func TestDispatchPreparedDoesNotMarkAfterLeaseLostDuringHandler(t *testing.T) {
-	leader := true
-	c := &Consumer{stop: make(chan struct{}), isLeader: func() bool { return leader }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		leader = false
-		return events.Result{Disposition: events.Ack}
-	}}
-	shouldMark, err := c.dispatchPrepared(p)
-	if !errors.Is(err, kvcache.ErrLeaderLeaseLost) {
-		t.Fatalf("dispatchPrepared error=%v, want ErrLeaderLeaseLost", err)
-	}
-	if shouldMark {
-		t.Fatal("offset became committable after leader lease was lost")
-	}
-}
-
-func TestDispatchPreparedRetriesUntilShutdownWithoutMarking(t *testing.T) {
-	attempts := 0
-	stop := make(chan struct{})
-	c := &Consumer{stop: stop, isLeader: func() bool { return false }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		attempts++
-		if attempts == 3 {
-			close(stop)
-		}
-		return events.Result{Disposition: events.Retry, Err: errors.New("permanent")}
-	}}
-	shouldMark, err := c.dispatchPrepared(p)
-	if err == nil {
-		t.Fatal("dispatch did not report shutdown")
-	}
-	if shouldMark {
-		t.Fatal("Retry was marked committable")
-	}
-	if attempts != 3 {
-		t.Fatalf("handler attempts = %d, want 3", attempts)
-	}
-}
-
-func TestDispatchPreparedAbortsRetryOnShutdown(t *testing.T) {
-	stop := make(chan struct{})
-	c := &Consumer{stop: stop, isLeader: func() bool { return false }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		return events.Result{Disposition: events.Retry, Err: errors.New("transient")}
-	}}
-	result := make(chan error, 1)
-	go func() {
-		_, err := c.dispatchPrepared(p)
-		result <- err
-	}()
-	close(stop)
-	select {
-	case err := <-result:
-		if err == nil {
-			t.Fatal("dispatchPrepared did not report aborted retry")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("dispatchPrepared did not abort on shutdown")
-	}
-}
-
-func TestDispatchPreparedRejectsInvalidDisposition(t *testing.T) {
-	stop := make(chan struct{})
-	c := &Consumer{stop: stop, isLeader: func() bool { return false }}
-	p := preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result {
-		close(stop)
-		return events.Result{Disposition: events.Disposition(99)}
-	}}
-	if _, err := c.dispatchPrepared(p); err == nil {
-		t.Fatal("dispatchPrepared accepted invalid disposition")
 	}
 }
 

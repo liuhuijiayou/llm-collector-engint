@@ -1,4 +1,4 @@
-// actor_bench_test.go 测量多 Instance 并发写入场景下 instanceActorManager 的调度开销。
+// actor_bench_test.go 测量多 Instance 并发写入场景下 eventActorManager 的调度开销。
 //
 // 测量维度：
 //   - ns/op       : 一次"全员一轮"的墙钟时间（N 个 Handle 全部完成）
@@ -7,8 +7,9 @@
 //   - messages/s  : 折合吞吐（N × 1000 / ns/op）
 //
 // 与 test/perf/BenchmarkHandleMessage4000/RootBlocks（~8.3 ms 单核）对比：
-//   Instances_1 的 ns/op 差值 ≈ actor channel dispatch 固定开销
-//   Instances_N 的 ns/op 斜率 ≈ sync.Map / RWMutex 锁竞争代价
+//
+//	Instances_1 的 ns/op 差值 ≈ actor channel dispatch 固定开销
+//	Instances_N 的 ns/op 斜率 ≈ sync.Map / RWMutex 锁竞争代价
 package consumer
 
 import (
@@ -74,7 +75,7 @@ func benchmarkActorManagerN(b *testing.B, n int) {
 		idleTimeout:   time.Hour,
 	}
 
-	manager := newInstanceActorManager(
+	manager := newEventActorManager(
 		cfg,
 		func(e preparedEvent) events.Result { return e.handle() },
 		func() bool { return true },
@@ -97,8 +98,7 @@ func benchmarkActorManagerN(b *testing.B, n int) {
 		clearPayload := actorBenchClearPayload(b)
 		done := make(chan struct{})
 		if err := manager.Submit(preparedEvent{
-			typeName:     events.TypeKV,
-			instanceName: name,
+			actorKey: kvActorKey(name),
 			handle: func() events.Result {
 				msg := events.KafkaKVEventMessage{
 					ClusterName:  actorBenchCluster,
@@ -121,8 +121,7 @@ func benchmarkActorManagerN(b *testing.B, n int) {
 		warmupDone := make(chan struct{})
 		warmupPayload := payload // 闭包捕获当前 instance 的 payload
 		if err := manager.Submit(preparedEvent{
-			typeName:     events.TypeKV,
-			instanceName: name,
+			actorKey: kvActorKey(name),
 			handle: func() events.Result {
 				msg := events.KafkaKVEventMessage{
 					ClusterName:  actorBenchCluster,
@@ -157,8 +156,7 @@ func benchmarkActorManagerN(b *testing.B, n int) {
 			payload := states[i].payload
 
 			if err := manager.Submit(preparedEvent{
-				typeName:     events.TypeKV,
-				instanceName: name,
+				actorKey: kvActorKey(name),
 				handle: func() events.Result {
 					msg := events.KafkaKVEventMessage{
 						ClusterName:  actorBenchCluster,

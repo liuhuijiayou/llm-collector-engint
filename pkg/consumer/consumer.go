@@ -18,11 +18,11 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// 同步处理路径中的 Retry 会阻塞当前 partition，直到处理成功或 Consumer 关闭。
-// KV 生产路径改由 Instance Actor 异步执行，并使用独立的有限重试预算。
+// Retryable actor events use a bounded exponential backoff.
 const (
-	retryInitialDelay = 100 * time.Millisecond
-	retryMaxDelay     = 5 * time.Second
+	retryInitialDelay        = 100 * time.Millisecond
+	retryMaxDelay            = 5 * time.Second
+	engineMetricsActorShards = 100
 )
 
 type Consumer struct {
@@ -30,11 +30,10 @@ type Consumer struct {
 	handleKV      func(events.KafkaKVEventMessage, bool) events.Result
 	handleMetrics func(events.KafkaEngineMetricsEventMessage, bool) events.Result
 	isLeader      func() bool
-	actors        *instanceActorManager
+	actors        *eventActorManager
 	closing       atomic.Bool
 	started       chan struct{}
 	done          chan struct{}
-	stop          chan struct{}
 }
 
 func New(topic, group, bizdef string, isLeader func() bool, kv *kvcache.Service, metrics *enginemetrics.Service) (*Consumer, error) {
@@ -47,9 +46,8 @@ func New(topic, group, bizdef string, isLeader func() bool, kv *kvcache.Service,
 		isLeader:      isLeader,
 		started:       make(chan struct{}),
 		done:          make(chan struct{}),
-		stop:          make(chan struct{}),
 	}
-	c.actors = newInstanceActorManager(defaultActorConfig(), c.handleActorEvent, c.leaderActive)
+	c.actors = newEventActorManager(defaultActorConfig(), handlePrepared, c.leaderActive)
 	consumer, err := fwkafka.NewKsKafkaConsumerWithParameter(newConsumerParameter(topic, group, bizdef, c))
 	if err != nil {
 		return nil, err
@@ -60,7 +58,10 @@ func New(topic, group, bizdef string, isLeader func() bool, kv *kvcache.Service,
 
 func newConsumerParameter(topic, group, bizdef string, c *Consumer) fwkafka.ConsumerParameter {
 	return fwkafka.ConsumerParameter{
-		BizDif: bizdef, Name: "lucario", Topic: topic, GroupID: group,
+		BizDif:               bizdef,
+		Name:                 "lucario",
+		Topic:                topic,
+		GroupID:              group,
 		ManualCommit:         false,
 		ManualMark:           false,
 		IsFirstConsumeOldest: true,
@@ -89,8 +90,6 @@ func (c *Consumer) Started() <-chan struct{} {
 
 func (c *Consumer) Close(ctx context.Context) error {
 	c.closing.Store(true)
-	// 关闭 stop 通道，唤醒仍在退避等待的 Dispatch，避免 Close 被重试拖住。
-	close(c.stop)
 	closed := make(chan error, 1)
 	go func() { closed <- c.consumer.Close() }()
 	var closeErr error
@@ -116,10 +115,13 @@ func (c *Consumer) Close(ctx context.Context) error {
 	return errors.Join(closeErr, startErr, actorErr)
 }
 
-// dispatchAsync is the production Kafka callback path. KV records become
-// committable once a bounded InstanceName actor mailbox accepts ownership;
-// Metrics retain their existing synchronous processing contract.
+// dispatchAsync makes a record committable once its bounded actor mailbox
+// accepts ownership.
 func (c *Consumer) dispatchAsync(value []byte) (shouldMark bool, err error) {
+	if !c.leaderActive() {
+		return false, kvcache.ErrLeaderLeaseLost
+	}
+
 	start := time.Now()
 	eventType := ""
 	defer perf.RecordCostUS(perf.MetricKafkaConsumeCostUS, start, func(bool) []perf.Tag {
@@ -135,19 +137,14 @@ func (c *Consumer) dispatchAsync(value []byte) (shouldMark bool, err error) {
 			{Key: perf.TagStatus, Value: status},
 		}
 	})
+
 	p := c.prepare(value)
-	eventType = p.typeName
+	eventType = p.actorKey.eventType
 	if p.dropErr != nil {
 		return true, p.dropErr
 	}
-	if p.typeName != events.TypeKV {
-		return c.dispatchPrepared(p)
-	}
-	if !c.leaderActive() {
-		return false, kvcache.ErrLeaderLeaseLost
-	}
 	if c.actors == nil {
-		return false, fmt.Errorf("consumer: instance actor manager is unavailable")
+		return false, fmt.Errorf("consumer: event actor manager is unavailable")
 	}
 	if err := c.actors.Submit(p); err != nil {
 		return false, err
@@ -161,52 +158,17 @@ func (c *Consumer) dispatchAsync(value []byte) (shouldMark bool, err error) {
 	return true, nil
 }
 
-func (c *Consumer) dispatchPrepared(p preparedEvent) (shouldMark bool, err error) {
-	delay := retryInitialDelay
-	for attempt := 1; ; attempt++ {
-		result := handlePrepared(p)
-		switch result.Disposition {
-		case events.Ack:
-			// 内存 Apply 成功并不代表此刻仍有权推进 Kafka offset。若处理期间
-			// lease 丢失，旧 leader 的本地 Cache/Cursor 可能已提交，但必须让
-			// 新 leader 从稳定 Consumer Group 接续。
-			if !c.leaderActive() {
-				return false, kvcache.ErrLeaderLeaseLost
-			}
-			return true, nil
-		case events.Drop:
-			if !c.leaderActive() {
-				return false, kvcache.ErrLeaderLeaseLost
-			}
-			return true, result.Err
-		case events.Retry:
-			slog.Warn("retry Kafka event", "error", result.Err, "type", p.typeName, "attempt", attempt, "retry_after", delay)
-		default:
-			// 未知 disposition 属于程序错误，但自动提交模式下不能正常返回并
-			// 让框架越过当前 offset。把它降级成同消息 Retry，持续暴露告警。
-			result.Err = fmt.Errorf("invalid Kafka event disposition %d", result.Disposition)
-			slog.Error("retry Kafka event with invalid disposition", "error", result.Err,
-				"type", p.typeName, "attempt", attempt, "retry_after", delay)
-		}
-		if !c.wait(delay) {
-			return false, fmt.Errorf("abort retry on shutdown: %w", result.Err)
-		}
-		delay = min(delay*2, retryMaxDelay)
-	}
-}
-
-func (c *Consumer) handleActorEvent(event preparedEvent) events.Result {
-	return handlePrepared(event)
-}
-
-// handlePrepared 把 handler panic 转换成 Retry。同步路径因此停留在当前
-// partition；Actor 路径则使用自己的有限重试预算。
+// handlePrepared converts handler panics into a result for the actor's retry policy.
 func handlePrepared(p preparedEvent) (result events.Result) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			disposition := events.Retry
+			if p.actorKey.eventType == events.TypeEngineMetrics {
+				disposition = events.Drop
+			}
 			result = events.Result{
-				Disposition: events.Retry,
-				Err:         fmt.Errorf("Kafka event handler panic: %v", recovered),
+				Disposition: disposition,
+				Err:         fmt.Errorf("kafka event handler panic: %v", recovered),
 			}
 		}
 	}()
@@ -217,23 +179,10 @@ func (c *Consumer) leaderActive() bool {
 	return c.isLeader != nil && c.isLeader()
 }
 
-// wait 在退避期间等待，返回 false 表示 consumer 正在关闭、应放弃重试。
-func (c *Consumer) wait(delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-c.stop:
-		return false
-	}
-}
-
 type preparedEvent struct {
-	typeName     string
-	instanceName string
-	handle       func() events.Result
-	dropErr      error
+	actorKey actorKey
+	handle   func() events.Result
+	dropErr  error
 }
 
 func (c *Consumer) prepare(value []byte) preparedEvent {
@@ -246,13 +195,13 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 	case events.TypeKV:
 		var msg events.KafkaKVEventMessage
 		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
-			return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("decode kv event: %w", err)}
+			return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: fmt.Errorf("decode kv event: %w", err)}
 		}
 		if err := events.NormalizeTypedKVIdentity(&msg); err != nil {
-			return preparedEvent{typeName: envelope.Type, dropErr: err}
+			return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: err}
 		}
 		if err := msg.Validate(); err != nil {
-			return preparedEvent{typeName: envelope.Type, dropErr: err}
+			return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: err}
 		}
 		// 测试/诊断日志：默认 Debug 级别，避免污染生产日志。开启方式见
 		// pkg/consumer/main_test.go 的 TestMain（LUCARIO_DEBUG_LOGS=1）。
@@ -262,25 +211,28 @@ func (c *Consumer) prepare(value []byte) preparedEvent {
 			"payload_bytes", len(msg.Payload),
 			"topic", string(msg.Topic))
 		return preparedEvent{
-			typeName: events.TypeKV, instanceName: msg.InstanceName,
-			handle: func() events.Result { return c.handleKV(msg, c.isLeader()) },
+			actorKey: kvActorKey(msg.InstanceName),
+			handle:   func() events.Result { return c.handleKV(msg, c.isLeader()) },
 		}
 	case events.TypeEngineMetrics:
 		var msg events.KafkaEngineMetricsEventMessage
 		if err := msgpack.Unmarshal(envelope.Event, &msg); err != nil {
-			return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("decode engine metrics event: %w", err)}
+			return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: fmt.Errorf("decode engine metrics event: %w", err)}
 		}
 		if err := msg.Validate(); err != nil {
-			return preparedEvent{typeName: envelope.Type, dropErr: err}
+			return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: err}
 		}
 		slog.Debug("prepared engine metrics message",
 			"cluster_name", msg.ClusterName,
 			"pod_uid", msg.PodUID,
 			"observed_at", msg.ObservedAt,
 			"metric_families", len(msg.Metrics))
-		return preparedEvent{typeName: events.TypeEngineMetrics, handle: func() events.Result { return c.handleMetrics(msg, c.isLeader()) }}
+		return preparedEvent{
+			actorKey: engineMetricsActorKey(msg.ClusterName, msg.PodUID, engineMetricsActorShards),
+			handle:   func() events.Result { return c.handleMetrics(msg, c.isLeader()) },
+		}
 	default:
-		return preparedEvent{typeName: envelope.Type, dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}
+		return preparedEvent{actorKey: actorKey{eventType: envelope.Type}, dropErr: fmt.Errorf("unknown transport event type %q", envelope.Type)}
 	}
 }
 

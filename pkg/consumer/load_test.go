@@ -120,7 +120,7 @@ func TestLoadActorManager2000Instances(t *testing.T) {
 		retryMax:      time.Millisecond,
 		idleTimeout:   time.Hour,
 	}
-	manager := newInstanceActorManager(
+	manager := newEventActorManager(
 		cfg,
 		func(e preparedEvent) events.Result { return e.handle() },
 		func() bool { return true },
@@ -156,8 +156,7 @@ func TestLoadActorManager2000Instances(t *testing.T) {
 		// AllBlocksCleared
 		clearDone := make(chan struct{})
 		if err := manager.Submit(preparedEvent{
-			typeName:     events.TypeKV,
-			instanceName: name,
+			actorKey: kvActorKey(name),
 			handle: func() events.Result {
 				r := svc.Handle(events.KafkaKVEventMessage{
 					ClusterName:  loadTestCluster,
@@ -177,8 +176,7 @@ func TestLoadActorManager2000Instances(t *testing.T) {
 
 		// Warmup（通过 Submit 投递，异步完成）
 		if err := manager.Submit(preparedEvent{
-			typeName:     events.TypeKV,
-			instanceName: name,
+			actorKey: kvActorKey(name),
 			handle: func() events.Result {
 				seq := instances[i].seq.Add(1)
 				r := svc.Handle(events.KafkaKVEventMessage{
@@ -232,8 +230,7 @@ func TestLoadActorManager2000Instances(t *testing.T) {
 					totalSubmitted.Add(1)
 
 					err := manager.Submit(preparedEvent{
-						typeName:     events.TypeKV,
-						instanceName: name,
+						actorKey: kvActorKey(name),
 						handle: func() events.Result {
 							handleStart := time.Now()
 							r := svc.Handle(events.KafkaKVEventMessage{
@@ -362,5 +359,3 @@ func loadTest4000RootPayload(t *testing.T, hashBase int64) []byte {
 	}
 	return p
 }
-
-
